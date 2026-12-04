@@ -23,12 +23,19 @@ x-airflow-common: &airflow-common
     POSTGRES_USER: postgres
     POSTGRES_PASSWORD: postgres
     MLFLOW_TRACKING_URI: http://mlflow:5000
+    ARTIFACTS_DIR: /opt/airflow/artifacts
+    LOCAL_DATASETS_DIR: /opt/airflow/datasets
+    # Opcionales: sin credenciales la ingesta usa los CSV locales
+    KAGGLE_USERNAME: ${KAGGLE_USERNAME:-}
+    KAGGLE_KEY: ${KAGGLE_KEY:-}
     GIT_PYTHON_REFRESH: quiet
   volumes:
     - ./airflow/dags:/opt/airflow/dags
     - ./airflow/logs:/opt/airflow/logs
     - ./airflow/plugins:/opt/airflow/plugins
     - ./pipeline:/opt/airflow/pipeline
+    - ./artifacts:/opt/airflow/artifacts
+    - ./Dockerfiles/datasets:/opt/airflow/datasets:ro
   user: "${AIRFLOW_UID:-50000}:0"
   depends_on: &airflow-common-depends-on
     postgres:
@@ -147,8 +154,8 @@ services:
     command:
       - -c
       - |
-        mkdir -p /opt/airflow/logs /opt/airflow/dags /opt/airflow/plugins
-        chown -R "${AIRFLOW_UID:-50000}:0" /opt/airflow/logs /opt/airflow/dags /opt/airflow/plugins
+        mkdir -p /opt/airflow/logs /opt/airflow/dags /opt/airflow/plugins /opt/airflow/artifacts
+        chown -R "${AIRFLOW_UID:-50000}:0" /opt/airflow/logs /opt/airflow/dags /opt/airflow/plugins /opt/airflow/artifacts
         exec /entrypoint airflow version
     environment:
       <<: *airflow-common-env

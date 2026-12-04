@@ -2,6 +2,12 @@
 
 import numpy as np
 
+# Nombre de las tablas por split, iguales en bronze, silver y gold
+TABLES = {
+    "train": "passenger_satisfaction_train",
+    "test": "passenger_satisfaction_test",
+}
+
 ID_COLUMN = "id"
 TARGET = "satisfaction"
 POS_LABEL = "satisfied"

@@ -14,6 +14,10 @@ USER airflow
 COPY Dockerfiles/trainer/requirements.txt /tmp/ml-requirements.txt
 RUN ${ML_PYTHON} -m pip install --no-cache-dir -r /tmp/ml-requirements.txt
 
+# Dependencias extra que solo usan las tareas de Airflow (por ejemplo kagglehub para la ingesta)
+COPY Dockerfiles/airflow/requirements.txt /tmp/airflow-ml-requirements.txt
+RUN ${ML_PYTHON} -m pip install --no-cache-dir -r /tmp/airflow-ml-requirements.txt
+
 # external_python verifica si el venv tiene pendulum (python -c "import pendulum") antes
 # de cada tarea; si falta, el ModuleNotFoundError queda en el log aunque la tarea funcione.
 # Se instala la misma versión que usa Airflow para que el chequeo pase.

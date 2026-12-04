@@ -235,7 +235,8 @@ MLOPs1_CEIA/
 │   ├── postgres/
 │   │   ├── Dockerfile
 │   │   ├── create_schemas.sql
-│   │   └── create_mlflow_db.sql
+│   │   ├── create_mlflow_db.sql
+│   │   └── create_airflow_db.sql    # Base de metadatos de Airflow
 │   ├── mlflow/
 │   │   ├── Dockerfile
 │   │   └── requirements.txt
@@ -243,13 +244,21 @@ MLOPs1_CEIA/
 │   │   ├── Dockerfile
 │   │   └── requirements.txt
 │   ├── airflow/
-│   │   └── download_kaggle.py       # Utilidad auxiliar, no DAG activo
+│   │   ├── Dockerfile               # Imagen de Airflow con un venv aparte para el pipeline
+│   │   └── requirements.txt         # Dependencias extra del venv (kagglehub)
 │   └── prediction/                  # Servicio de inferencia
 │       ├── Dockerfile
 │       └── requirements.txt
+├── airflow/
+│   ├── dags/
+│   │   ├── smoke_test.py            # Prueba de la infraestructura de Airflow
+│   │   └── ingest_bronze.py         # Kaggle (o CSV locales) → Bronze
+│   ├── plugins/
+│   └── logs/                        # Se genera al ejecutar Airflow (ignorado por git)
 ├── pipeline/
 │   ├── config.py                    # Definiciones de columnas y variables
 │   ├── database.py                  # Acceso a PostgreSQL
+│   ├── ingestion.py                 # Descarga del dataset y carga en Bronze
 │   ├── cleaning.py                  # Limpieza y ajuste de imputación
 │   ├── features.py                  # Ingeniería de características
 │   ├── training.py                  # Clasificador y evaluación
