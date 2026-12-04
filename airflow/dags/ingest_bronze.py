@@ -1,7 +1,7 @@
 """Ingesta: dataset de Kaggle (o CSV locales) -> Bronze.
 
-Agrega a bronze.passenger_satisfaction_train y _test los pasajeros (por id) que todavía
-no estén; nunca borra ni modifica filas existentes, así que re-ejecutarlo no duplica nada.
+Agrega a bronze.passenger_satisfaction_train y _test los pasajeros que todavía
+no estén; nunca borra ni modifica filas existentes.
 Así la carga de Bronze deja de depender de que Postgres se inicialice con un volumen nuevo.
 
 Parámetro source:
