@@ -139,9 +139,178 @@ El proyecto incluye scripts/create_prediction_data.sql, que crea bronze.passenge
 
 Esto es un mecanismo de prueba, no una ingesta de pasajeros reales. Requiere que la tabla de test ya exista. El script usa CREATE TABLE IF NOT EXISTS, por lo que no duplica registros si la tabla ya fue creada.
 
-## 8. Reproducción de la arquitectura desde cero
+## 8. Orquestación con Airflow
 
-### 8.1 Requisitos
+Airflow ejecuta como DAGs de la ingesta a Bronze, el entrenamiento con registro y promoción del modelo, y la inferencia por lotes. El código de dominio sigue en `pipeline/` y `predictions.py`; los DAGs solo definen el orden, los reintentos y cuándo se ejecuta cada paso.
+
+### 8.1 Qué usa
+
+| Elemento | Detalle |
+| --- | --- |
+| Versión | Apache Airflow 3.4.0 sobre Python 3.12 (imagen `apache/airflow:3.4.0-python3.12`) |
+| Executor | `LocalExecutor`: las tareas corren como procesos dentro del scheduler, sin Celery ni Redis |
+| Base de metadatos | `airflow_db`, en el mismo PostgreSQL del proyecto, separada de `mlops_ceia` y `mlflow_db` |
+| Imagen | `Dockerfiles/airflow/Dockerfile`, construida como `airflow_system` |
+| Interfaz y API | `http://localhost:8080`, usuario `airflow` y contraseña `airflow` |
+
+Airflow 3 se divide en varios procesos, cada uno en su contenedor:
+
+| Servicio | Función |
+| --- | --- |
+| `airflow-init` | Migra `airflow_db`, crea el usuario admin y termina |
+| `airflow-apiserver` | Interfaz web y API de ejecución de tareas (puerto 8080) |
+| `airflow-scheduler` | Decide qué tareas corren y las ejecuta |
+| `airflow-dag-processor` | Lee y valida los archivos de `airflow/dags/` |
+
+La configuración común a los cuatro servicios está una sola vez en el bloque `x-airflow-common` de `docker-compose.yml` y se reutiliza con anclas de YAML (`<<: *airflow-common`).
+
+#### Entorno aislado para el código del pipeline
+
+La imagen contiene dos entornos de Python:
+
+- El de Airflow, con sus propias dependencias.
+- Un venv en `/opt/ml-venv` con las mismas dependencias que el trainer (`Dockerfiles/trainer/requirements.txt`), más `kagglehub` (`Dockerfiles/airflow/requirements.txt`) y `pendulum`.
+
+Las tareas que usan el pipeline se declaran con `@task.external_python(python=ML_PYTHON)` y corren en el venv. Así mlflow, scikit-learn y su versión de SQLAlchemy no chocan con las dependencias de Airflow, y el código se ejecuta con las mismas versiones que en el contenedor `trainer`. Como el venv no tiene Airflow instalado, cada función de tarea es autocontenida: hace sus propios imports.
+
+#### Montajes
+
+| Carpeta local | En el contenedor | Uso |
+| --- | --- | --- |
+| `airflow/dags/` | `/opt/airflow/dags` | Definición de los DAGs |
+| `airflow/logs/` | `/opt/airflow/logs` | Logs de cada tarea (ignorado por git) |
+| `airflow/plugins/` | `/opt/airflow/plugins` | Reservado para plugins; hoy vacío |
+| `pipeline/` | `/opt/airflow/pipeline` | Código del pipeline, importable gracias a `PYTHONPATH=/opt/airflow` |
+| `predictions.py` | `/opt/airflow/predictions.py` (solo lectura) | Script de inferencia que ejecuta `batch_predict` |
+| `artifacts/` | `/opt/airflow/artifacts` | Artefactos que se pasan entre tareas del entrenamiento |
+| `Dockerfiles/datasets/` | `/opt/airflow/datasets` (solo lectura) | CSV locales de respaldo para la ingesta |
+
+Como el código está montado y no copiado en la imagen, los cambios en `pipeline/`, `predictions.py` o los DAGs se ven sin reconstruir. Solo hace falta reconstruir la imagen si cambian las dependencias.
+
+### 8.2 Cómo levantarlo
+
+#### Base de metadatos
+
+En un volumen de PostgreSQL nuevo, `airflow_db` se crea sola con `Dockerfiles/postgres/create_airflow_db.sql`. Si `db_data` ya existía de antes, los scripts de inicialización no se vuelven a ejecutar y hay que crearla una vez a mano:
+
+```bash
+docker compose exec postgres psql -U postgres -c "CREATE DATABASE airflow_db;"
+```
+
+#### Levantar los servicios
+
+```bash
+docker compose up -d --build postgres mlflow airflow-apiserver airflow-scheduler airflow-dag-processor
+```
+
+#### Descarga de Kaggle
+
+La ingesta puede descargar el dataset de Kaggle. Es público, así que funciona sin credenciales. Si hicieran falta, se definen en un archivo `.env` en la raíz del repositorio, que Compose lee automáticamente:
+
+```text
+KAGGLE_USERNAME=tu_usuario
+KAGGLE_KEY=tu_api_key
+```
+
+Si la descarga falla por cualquier motivo, la ingesta usa los CSV de `Dockerfiles/datasets/`.
+
+#### Ejecutar DAGs
+
+Los DAGs nuevos aparecen pausados. Desde la interfaz se activan con el interruptor de cada DAG y se lanzan con el botón Trigger. Desde la línea de comandos:
+
+```bash
+# Activar un DAG
+docker compose exec airflow-scheduler airflow dags unpause train_passenger_satisfaction
+
+# Lanzar una corrida (opcionalmente con parámetros)
+docker compose exec airflow-scheduler airflow dags trigger train_passenger_satisfaction
+docker compose exec airflow-scheduler airflow dags trigger ingest_bronze --conf '{"source": "local"}'
+
+# Ver el estado de las corridas
+docker compose exec airflow-scheduler airflow dags list-runs train_passenger_satisfaction
+```
+
+Para comprobar que la infraestructura funciona, se puede lanzar primero `smoke_test` (ver 8.3).
+
+Para detener Airflow sin perder su estado:
+
+```bash
+docker compose stop airflow-apiserver airflow-scheduler airflow-dag-processor
+```
+
+### 8.3 DAGs disponibles
+
+| DAG | Programación | Qué hace |
+| --- | --- | --- |
+| `smoke_test` | Manual | Verifica la infraestructura de Airflow |
+| `ingest_bronze` | Manual | Kaggle (o CSV locales) → Bronze |
+| `train_passenger_satisfaction` | Manual | Bronze → Silver → Gold → modelo registrado y promovido en MLflow |
+| `batch_predict` | Diaria (`@daily`) | Pasajeros nuevos → predicciones en Gold |
+
+En un entorno nuevo, el orden es: `ingest_bronze` → `train_passenger_satisfaction` → preparar pasajeros a predecir (sección 9.4) → `batch_predict`.
+
+Todos los DAGs tienen `catchup=False`, es decir, no ejecutan retroactivamente los días previos a su activación. Los que escriben tablas o artefactos tienen `max_active_runs=1`, para que dos corridas simultáneas no se pisen.
+
+#### `smoke_test`
+
+```text
+airflow_environment → ml_environment
+```
+
+`airflow_environment` corre en el Python de Airflow. `ml_environment` corre en el venv del pipeline: importa `pipeline`, muestra las versiones de scikit-learn y mlflow, y cuenta las filas de Bronze. Si ambas tareas terminan bien, el entorno aislado, el código montado y la conexión a PostgreSQL funcionan.
+
+#### `ingest_bronze`
+
+```text
+resolve_source → load_bronze
+```
+
+Hace que la carga de Bronze deje de depender de que PostgreSQL se inicialice con un volumen nuevo. La lógica está en `pipeline/ingestion.py`, que también puede ejecutarse por fuera de Airflow con `python -m pipeline.ingestion [--source local]`.
+
+- **Parámetro `source`**: `kaggle` (por defecto) o `local`.
+- **`resolve_source`**: con `kaggle`, descarga el dataset con `kagglehub`; si falla (sin red o sin permisos), usa los CSV locales. Con `local`, usa directamente los CSV locales. En ambos casos verifica que los archivos tengan exactamente las columnas esperadas, para no cargar columnas corridas.
+- **`load_bronze`**: Bronze solo crece. Cada CSV se copia con `COPY` a una tabla temporal y desde ahí se inserta con `INSERT ... ON CONFLICT (id) DO NOTHING`: los pasajeros cuyo `id` ya existe se ignoran, y nunca se borra ni modifica una fila. Volver a ejecutar el DAG con los mismos datos agrega 0 filas. Ambos splits se cargan en una sola transacción, así que si algo falla Bronze queda como estaba. El log muestra, por tabla, las filas leídas y las agregadas.
+
+Las tablas de Bronze, con sus tipos y restricciones, las sigue creando el script de inicialización de PostgreSQL; el DAG solo carga datos.
+
+#### `train_passenger_satisfaction`
+
+```text
+check_inputs → bronze_to_silver → silver_to_gold → train_and_evaluate → register_model → promote_if_better
+```
+
+Cada tarea ejecuta un método de `MedallionPipeline` (`pipeline/run.py`). Como cada tarea es un proceso separado, los pasos no comparten memoria: se pasan los datos por PostgreSQL (Silver y Gold) y por la carpeta `artifacts/`.
+
+| Tarea | Lee | Escribe |
+| --- | --- | --- |
+| `check_inputs` | Bronze y `/health` de MLflow | Nada; falla rápido si Bronze está vacío o MLflow no responde |
+| `bronze_to_silver` | Bronze | Silver y `cleaner.joblib` (DataCleaner ajustado solo con train) |
+| `silver_to_gold` | Silver | Gold |
+| `train_and_evaluate` | Gold y `cleaner.joblib` | `model.joblib` y `metrics.json` |
+| `register_model` | Artefactos y una muestra de Gold | Corrida y nueva versión de `passenger_satisfaction` en MLflow |
+| `promote_if_better` | Métricas en MLflow | Alias `champion` |
+
+**Promoción**: `promote_if_better` compara la métrica `test_fbeta_0.5` de la versión nueva con la del modelo que tiene el alias `champion`. El alias pasa a la versión nueva solo si la supera; si empata o es peor, se mantiene el `champion` actual. Si todavía no hay `champion`, la primera versión registrada lo es. La métrica y el alias se configuran con las constantes `PROMOTION_METRIC` y `CHAMPION_ALIAS` de `pipeline/run.py`. La inferencia puede cargar el modelo vigente con `models:/passenger_satisfaction@champion`.
+
+**Reintentos**: cada tarea tiene 1 reintento y un límite de 30 minutos, salvo `check_inputs` y `register_model`, que no se reintentan; un reintento de `register_model` registraría una versión duplicada. Una corrida completa tarda unos 5 minutos y medio.
+
+`python -m pipeline.run` (el servicio `trainer`) ejecuta los mismos pasos en secuencia, incluida la promoción, así que entrenar desde Airflow o desde el contenedor deja el mismo resultado.
+
+#### `batch_predict`
+
+```text
+count_passengers → has_passengers → run_predictions
+```
+
+- **`count_passengers`**: cuenta las filas de `bronze.passenger_satisfaction_predict`; devuelve 0 si la tabla no existe.
+- **`has_passengers`**: si no hay pasajeros, corta el DAG y `run_predictions` queda como `skipped` en lugar de fallar.
+- **`run_predictions`**: ejecuta `predictions.py` sin modificaciones en el venv del pipeline.
+
+El DAG solo orquesta: qué versión del modelo se usa y cómo se escriben los resultados lo define `predictions.py` (ver sección 7), por lo que los cambios en ese script no requieren tocar el DAG. Corre una vez por día a las 00:00 UTC mientras esté activado.
+
+## 9. Reproducción de la arquitectura desde cero
+
+### 9.1 Requisitos
 
 - Docker Desktop con Docker Compose disponible.
 - Git para obtener el repositorio.
@@ -150,7 +319,7 @@ Esto es un mecanismo de prueba, no una ingesta de pasajeros reales. Requiere que
 
 > Advertencia: los siguientes comandos asumen que los scripts de inicialización se ejecutan sobre un volumen PostgreSQL nuevo. Si ya existe db_data, los scripts de inicialización no necesariamente se vuelven a ejecutar.
 
-### 8.2 Obtener el proyecto y levantar infraestructura
+### 9.2 Obtener el proyecto y levantar infraestructura
 
 ```bash
 git clone https://github.com/LucianaSimon/MLOPs1_CEIA.git
@@ -173,7 +342,7 @@ docker compose up -d s3 create_s3_buckets
 
 La consola web de MinIO queda disponible en el puerto 9001 (usuario `minio`, contraseña `minio123`, definidos en docker-compose.yml).
 
-### 8.3 Entrenar y registrar el modelo
+### 9.3 Entrenar y registrar el modelo
 
 ```bash
 docker compose build trainer
@@ -182,7 +351,7 @@ docker compose run --rm trainer
 
 Este paso es necesario en un entorno nuevo para disponer de un modelo registrado y sus artefactos en MLflow. La ejecución también produce artifacts/model.joblib y artifacts/metrics.json en la carpeta local montada.
 
-### 8.4 Crear pasajeros de prueba
+### 9.4 Crear pasajeros de prueba
 
 Windows / Anaconda Prompt (CMD):
 
@@ -198,7 +367,7 @@ docker compose exec -T postgres psql -U postgres -d mlops_ceia < scripts/create_
 
 Nota: el script fue probado con una base que ya contenía los datos de test. Si la tabla de origen no existe, debe resolverse primero la carga de Bronze.
 
-### 8.5 Ejecutar inferencia
+### 9.5 Ejecutar inferencia
 
 ```bash
 docker compose build prediction
@@ -211,7 +380,7 @@ En el entorno de desarrollo se comprobó también la ejecución con --no-deps cu
 docker compose run --rm --no-deps prediction
 ```
 
-### 8.6 Verificar resultados
+### 9.6 Verificar resultados
 
 ```bash
 docker compose exec postgres psql -U postgres -d mlops_ceia -c "SELECT COUNT(*) FROM bronze.passenger_satisfaction_predict;"
@@ -221,7 +390,7 @@ docker compose exec postgres psql -U postgres -d mlops_ceia -c "SELECT id, predi
 
 El primer conteo debería ser 100 después de preparar los datos de prueba. El segundo comando debe devolver filas solamente después de ejecutar la inferencia correctamente.
 
-## 9. Organización del repositorio
+## 10. Organización del repositorio
 
 ```text
 MLOPs1_CEIA/
@@ -235,7 +404,8 @@ MLOPs1_CEIA/
 │   ├── postgres/
 │   │   ├── Dockerfile
 │   │   ├── create_schemas.sql
-│   │   └── create_mlflow_db.sql
+│   │   ├── create_mlflow_db.sql
+│   │   └── create_airflow_db.sql    # Base de metadatos de Airflow
 │   ├── mlflow/
 │   │   ├── Dockerfile
 │   │   └── requirements.txt
@@ -243,13 +413,23 @@ MLOPs1_CEIA/
 │   │   ├── Dockerfile
 │   │   └── requirements.txt
 │   ├── airflow/
-│   │   └── download_kaggle.py       # Utilidad auxiliar, no DAG activo
+│   │   ├── Dockerfile               # Imagen de Airflow con un venv aparte para el pipeline
+│   │   └── requirements.txt         # Dependencias extra del venv (kagglehub)
 │   └── prediction/                  # Servicio de inferencia
 │       ├── Dockerfile
 │       └── requirements.txt
+├── airflow/
+│   ├── dags/
+│   │   ├── smoke_test.py            # Prueba de la infraestructura de Airflow
+│   │   ├── ingest_bronze.py         # Kaggle (o CSV locales) → Bronze
+│   │   ├── train_passenger_satisfaction.py  # Bronze → Gold → modelo en MLflow
+│   │   └── batch_predict.py         # Inferencia por lotes diaria
+│   ├── plugins/
+│   └── logs/                        # Se genera al ejecutar Airflow (ignorado por git)
 ├── pipeline/
 │   ├── config.py                    # Definiciones de columnas y variables
 │   ├── database.py                  # Acceso a PostgreSQL
+│   ├── ingestion.py                 # Descarga del dataset y carga en Bronze
 │   ├── cleaning.py                  # Limpieza y ajuste de imputación
 │   ├── features.py                  # Ingeniería de características
 │   ├── training.py                  # Clasificador y evaluación
@@ -262,7 +442,7 @@ MLOPs1_CEIA/
 
 La estructura mezcla infraestructura (Dockerfiles, Compose), lógica de dominio (pipeline) y puntos de entrada (pipeline.run, predictions.py). Esto permite construir imágenes separadas para entrenamiento e inferencia.
 
-## 10. Pruebas y criterios de aceptación de la arquitectura
+## 11. Pruebas y criterios de aceptación de la arquitectura
 
 La evaluación de esta entrega se enfoca en la ejecución técnica y en la trazabilidad, no en alcanzar un valor objetivo de accuracy o F1.
 
@@ -278,7 +458,7 @@ La evaluación de esta entrega se enfoca en la ejecución técnica y en la traza
 | Persistencia | La tabla Gold de predicciones incluye id, resultado y versión |
 | Portabilidad | Los servicios pueden construirse en otro equipo con Docker y datos/modelo inicializados |
 
-## 11. Decisiones arquitectónicas y justificación
+## 12. Decisiones arquitectónicas y justificación
 
 | Decisión | Beneficio | Contrapartida actual |
 | --- | --- | --- |

@@ -24,11 +24,19 @@ class Database:
             f"postgresql+psycopg2://{user}:{password}@{host}:{port}/{name}"
         )
 
-    def read(self, schema: str, table: str, order_by: str | None = None) -> pd.DataFrame:
+    def read(
+        self,
+        schema: str,
+        table: str,
+        order_by: str | None = None,
+        limit: int | None = None,
+    ) -> pd.DataFrame:
         # El orden de filas es determinístico para que el entrenamiento sea reproducible
         query = f"SELECT * FROM {schema}.{table}"
         if order_by:
             query += f" ORDER BY {order_by}"
+        if limit is not None:
+            query += f" LIMIT {int(limit)}"
         return pd.read_sql_query(query, self.engine)
 
     def write(self, df: pd.DataFrame, schema: str, table: str) -> None:

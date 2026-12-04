@@ -1,0 +1,2 @@
+# Dependencias del venv del pipeline que solo usa Airflow (se suman a las del trainer)
+kagglehub==1.0.3

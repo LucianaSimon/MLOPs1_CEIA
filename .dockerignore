@@ -2,6 +2,8 @@
 !Dockerfiles/
 !Dockerfiles/trainer/
 !Dockerfiles/trainer/requirements.txt
+!Dockerfiles/airflow/
+!Dockerfiles/airflow/requirements.txt
 !Dockerfiles/prediction/
 !Dockerfiles/prediction/requirements.txt
 !pipeline/
