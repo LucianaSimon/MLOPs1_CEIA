@@ -10,7 +10,8 @@ ejecutarlas como tareas separadas:
     pipeline.bronze_to_silver()
     pipeline.silver_to_gold()
     pipeline.train_and_evaluate()
-    pipeline.register_model()
+    run_id = pipeline.register_model()
+    pipeline.promote_if_better(run_id)
 """
 
 import json
@@ -19,7 +20,9 @@ from pathlib import Path
 
 import joblib
 import mlflow
+from mlflow.exceptions import MlflowException
 from mlflow.models import infer_signature
+from mlflow.tracking import MlflowClient
 
 from pipeline.cleaning import DataCleaner
 from pipeline.config import FEATURES, ID_COLUMN, TABLES
@@ -28,6 +31,11 @@ from pipeline.features import FeatureBuilder
 from pipeline.training import SatisfactionClassifier
 
 EXPERIMENT = "passenger_satisfaction"
+
+# Alias de MLflow que apunta a la versión del modelo que debe usar la inferencia
+CHAMPION_ALIAS = "champion"
+# Métrica (registrada en MLflow) con la que se decide si una versión nueva reemplaza al champion
+PROMOTION_METRIC = "test_fbeta_0.5"
 
 CLEANER_FILE = "cleaner.joblib"
 MODEL_FILE = "model.joblib"
@@ -46,17 +54,25 @@ class MedallionPipeline:
 
     Si MLFLOW_TRACKING_URI está definido, register_model registra la corrida como
     un experimento: hiperparámetros del Random Forest, métricas y el modelo.
+    promote_if_better mueve el alias champion a esa versión si mejora PROMOTION_METRIC.
     """
 
     def __init__(self, db: Database, artifacts_dir: Path):
         self.db = db
         self.artifacts_dir = Path(artifacts_dir)
 
+    @classmethod
+    def from_env(cls) -> "MedallionPipeline":
+        """Pipeline con la base y la carpeta de artefactos definidas por variables de entorno."""
+        return cls(Database(), Path(os.environ.get("ARTIFACTS_DIR", "artifacts")))
+
     def run(self) -> dict:
         self.bronze_to_silver()
         self.silver_to_gold()
         metrics = self.train_and_evaluate()
-        self.register_model()
+        run_id = self.register_model()
+        if run_id:
+            self.promote_if_better(run_id)
         return metrics
 
     def bronze_to_silver(self) -> dict[str, int]:
@@ -132,6 +148,41 @@ class MedallionPipeline:
             print(f"Experimento {EXPERIMENT} registrado en {tracking_uri}")
             return run.info.run_id
 
+    def promote_if_better(self, run_id: str) -> bool:
+        """Asigna el alias champion a la versión registrada por run_id si supera al champion actual.
+
+        Compara PROMOTION_METRIC de ambas corridas; si todavía no hay champion, la
+        versión nueva lo es. En caso de empate se mantiene el champion actual.
+        Devuelve True si se movió el alias.
+        """
+        client = MlflowClient(os.environ["MLFLOW_TRACKING_URI"])
+        versions = client.search_model_versions(f"name='{EXPERIMENT}' and run_id='{run_id}'")
+        if not versions:
+            raise ValueError(f"No hay una versión de {EXPERIMENT} registrada por la corrida {run_id}")
+        candidate = versions[0]
+        candidate_score = client.get_run(run_id).data.metrics[PROMOTION_METRIC]
+
+        try:
+            champion = client.get_model_version_by_alias(EXPERIMENT, CHAMPION_ALIAS)
+        except MlflowException:
+            champion = None
+
+        if champion is not None:
+            champion_score = client.get_run(champion.run_id).data.metrics.get(PROMOTION_METRIC)
+            print(
+                f"{PROMOTION_METRIC}: versión {candidate.version} = {candidate_score:.5f}, "
+                f"champion (versión {champion.version}) = {champion_score}"
+            )
+            if champion_score is not None and candidate_score <= champion_score:
+                print(f"Se mantiene la versión {champion.version} como {CHAMPION_ALIAS}")
+                return False
+        else:
+            print(f"No hay {CHAMPION_ALIAS}: la versión {candidate.version} pasa a serlo")
+
+        client.set_registered_model_alias(EXPERIMENT, CHAMPION_ALIAS, candidate.version)
+        print(f"Versión {candidate.version} promovida a {CHAMPION_ALIAS}")
+        return True
+
     def _read(self, schema: str, order_by: str) -> dict:
         return {
             split: self.db.read(schema, table, order_by=order_by)
@@ -148,6 +199,5 @@ class MedallionPipeline:
 
 
 if __name__ == "__main__":
-    artifacts_dir = Path(os.environ.get("ARTIFACTS_DIR", "artifacts"))
-    metrics = MedallionPipeline(Database(), artifacts_dir).run()
+    metrics = MedallionPipeline.from_env().run()
     print(json.dumps(metrics, indent=2))
