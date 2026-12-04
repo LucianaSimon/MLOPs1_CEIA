@@ -9,7 +9,7 @@ Credenciales de Kaggle (opcionales): variables KAGGLE_USERNAME y KAGGLE_KEY, o e
 ~/.kaggle/kaggle.json (Kaggle -> Settings -> API -> Create New Token).
 
 Las tablas de Bronze (con sus tipos y restricciones) las crea el script de
-inicialización de Postgres; acá solo se reemplaza su contenido.
+inicialización de Postgres; acá solo se agregan los pasajeros nuevos (por id).
 """
 
 import argparse
@@ -78,11 +78,15 @@ def resolve_source(source: str = "kaggle", local_dir: Path = LOCAL_DIR) -> Path:
     return local_dir
 
 
-def load_bronze(db: Database, csv_dir: Path) -> dict[str, int]:
-    """Reemplaza el contenido de las tablas de Bronze con los CSV de csv_dir.
+def load_bronze(db: Database, csv_dir: Path) -> dict[str, dict[str, int]]:
+    """Agrega a Bronze los pasajeros de los CSV de csv_dir que todavía no estén.
 
-    Vacía y carga ambas tablas en una sola transacción: si algo falla, Bronze queda
-    como estaba. Devuelve la cantidad de filas cargadas por split.
+    Bronze solo crece: nunca se borra ni se modifica lo que ya existe. Cada CSV se
+    copia a una tabla temporal y de ahí se inserta con ON CONFLICT (id) DO NOTHING,
+    así que volver a cargar el mismo archivo no duplica filas (agrega 0).
+
+    Ambos splits se cargan en una sola transacción: si algo falla, Bronze queda como
+    estaba. Devuelve, por split, las filas leídas del CSV y las agregadas.
     """
     csv_dir = Path(csv_dir)
     _validate(csv_dir)
@@ -93,13 +97,23 @@ def load_bronze(db: Database, csv_dir: Path) -> dict[str, int]:
         cursor = connection.connection.cursor()
         for split, file in FILES.items():
             table = f"bronze.{TABLES[split]}"
-            cursor.execute(f"TRUNCATE {table}")
+            staging = f"staging_{TABLES[split]}"
+
+            cursor.execute(
+                f"CREATE TEMP TABLE {staging} (LIKE {table} INCLUDING DEFAULTS) ON COMMIT DROP"
+            )
             with open(csv_dir / file, encoding="utf-8") as f:
                 cursor.copy_expert(
-                    f"COPY {table} ({columns}) FROM STDIN WITH (FORMAT csv, HEADER true)", f
+                    f"COPY {staging} ({columns}) FROM STDIN WITH (FORMAT csv, HEADER true)", f
                 )
-            rows[split] = cursor.rowcount
-            print(f"{table}: {cursor.rowcount} filas")
+            read = cursor.rowcount
+
+            cursor.execute(
+                f"INSERT INTO {table} ({columns}) SELECT {columns} FROM {staging} "
+                "ON CONFLICT (id) DO NOTHING"
+            )
+            rows[split] = {"read": read, "inserted": cursor.rowcount}
+            print(f"{table}: {read} filas leídas, {cursor.rowcount} agregadas")
     return rows
 
 

@@ -1,7 +1,8 @@
 """Ingesta: dataset de Kaggle (o CSV locales) -> Bronze.
 
-Reemplaza el contenido de bronze.passenger_satisfaction_train y _test. Así la carga
-de Bronze deja de depender de que Postgres se inicialice con un volumen nuevo.
+Agrega a bronze.passenger_satisfaction_train y _test los pasajeros (por id) que todavía
+no estén; nunca borra ni modifica filas existentes, así que re-ejecutarlo no duplica nada.
+Así la carga de Bronze deja de depender de que Postgres se inicialice con un volumen nuevo.
 
 Parámetro source:
 - "kaggle" (por defecto): descarga el dataset; si no hay credenciales o falla,
