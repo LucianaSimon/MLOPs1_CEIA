@@ -13,3 +13,9 @@ RUN python -m venv ${ML_VENV} && chown -R airflow: ${ML_VENV}
 USER airflow
 COPY Dockerfiles/trainer/requirements.txt /tmp/ml-requirements.txt
 RUN ${ML_PYTHON} -m pip install --no-cache-dir -r /tmp/ml-requirements.txt
+
+# external_python verifica si el venv tiene pendulum (python -c "import pendulum") antes
+# de cada tarea; si falta, el ModuleNotFoundError queda en el log aunque la tarea funcione.
+# Se instala la misma versión que usa Airflow para que el chequeo pase.
+RUN ${ML_PYTHON} -m pip install --no-cache-dir \
+    "pendulum==$(python -c 'from importlib.metadata import version; print(version("pendulum"))')"
