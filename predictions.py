@@ -17,7 +17,7 @@ MLFLOW_URI = os.environ.get(
     "http://localhost:5000"
 )
 MODEL_NAME = "passenger_satisfaction"
-MODEL_VERSION = "1"
+MODEL_ALIAS = "champion"
 
 mlflow.set_tracking_uri(MLFLOW_URI)
 
@@ -28,9 +28,9 @@ mlflow.set_tracking_uri(MLFLOW_URI)
 
 client = MlflowClient()
 
-version = client.get_model_version(
+version = client.get_model_version_by_alias(
     name=MODEL_NAME,
-    version=MODEL_VERSION
+    alias=MODEL_ALIAS
 )
 
 print("Versión del modelo:", version.version)
@@ -38,7 +38,7 @@ print("ID del entrenamiento:", version.run_id)
 
 # Recuperar Random Forest
 modelo = mlflow.sklearn.load_model(
-    f"models:/{MODEL_NAME}/{MODEL_VERSION}"
+    f"models:/{MODEL_NAME}/{version.version}"
 )
 
 # Descargar los transformadores del mismo entrenamiento
