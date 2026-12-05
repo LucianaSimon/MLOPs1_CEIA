@@ -29,6 +29,10 @@ x-airflow-common: &airflow-common
     KAGGLE_USERNAME: ${KAGGLE_USERNAME:-}
     KAGGLE_KEY: ${KAGGLE_KEY:-}
     GIT_PYTHON_REFRESH: quiet
+    MINIO_ENDPOINT: http://s3:9000
+    MINIO_ACCESS_KEY: minio
+    MINIO_SECRET_KEY: minio123
+    MINIO_BUCKET: models
   volumes:
     - ./airflow/dags:/opt/airflow/dags
     - ./airflow/logs:/opt/airflow/logs
@@ -89,6 +93,10 @@ services:
         - ARTIFACTS_DIR=/artifacts
         - MLFLOW_TRACKING_URI=http://mlflow:5000
         - GIT_PYTHON_REFRESH=quiet
+        - MINIO_ENDPOINT=http://s3:9000
+        - MINIO_ACCESS_KEY=minio
+        - MINIO_SECRET_KEY=minio123
+        - MINIO_BUCKET=models
       volumes:
         - ./artifacts:/artifacts
 
@@ -224,12 +232,13 @@ services:
       - "9000:9000"
       - "9001:9001"
     networks:
+      - default
       - backend
     environment:
       - MINIO_ACCESS_KEY=minio
       - MINIO_SECRET_KEY=minio123
-    #volumes:
-    #  - minio_data:/data
+    volumes:
+      - minio_data:/data
     command: server /data --console-address :9001
     healthcheck:
       test: [ "CMD", "mc", "ready", "local" ]
@@ -243,9 +252,10 @@ services:
     depends_on:
       - s3
     networks:
+      - default
       - backend
     entrypoint: >
-      /bin/sh -c ' sleep 5; /usr/bin/mc alias set s3 http://s3:9000 minio minio123; /usr/bin/mc mb s3/data; exit 0; '
+      /bin/sh -c ' sleep 5; /usr/bin/mc alias set s3 http://s3:9000 minio minio123; /usr/bin/mc mb --ignore-existing s3/data; /usr/bin/mc mb --ignore-existing s3/models; exit 0; '
 
 networks:
   backend:
@@ -254,3 +264,4 @@ networks:
 volumes:
   db_data:
   mlflow_data:
+  minio_data:
