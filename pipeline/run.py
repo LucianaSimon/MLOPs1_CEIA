@@ -23,13 +23,12 @@ import mlflow
 from mlflow.exceptions import MlflowException
 from mlflow.models import infer_signature
 from mlflow.tracking import MlflowClient
-from sklearn.pipeline import Pipeline
 
 from pipeline.cleaning import DataCleaner
 from pipeline.config import FEATURES, ID_COLUMN, TABLES, TARGET
 from pipeline.database import Database
 from pipeline.features import FeatureBuilder
-from pipeline.training import SatisfactionClassifier
+from pipeline.training import SatisfactionClassifier, build_inference_pipeline
 
 EXPERIMENT = "passenger_satisfaction"
 
@@ -131,11 +130,7 @@ class MedallionPipeline:
         classifier = artefactos["classifier"]
 
         # Encadenarlas en un único Pipeline (no se vuelve a entrenar nada)
-        modelo_completo = Pipeline([
-            ("cleaner", artefactos["cleaner"]),
-            ("features", artefactos["builder"]),
-            ("model", classifier.pipeline),
-        ])
+        modelo_completo = build_inference_pipeline(artefactos["cleaner"], artefactos["builder"], classifier)
 
         metrics = json.loads((self.artifacts_dir / METRICS_FILE).read_text())
         flat_metrics = {
