@@ -146,7 +146,7 @@ class MedallionPipeline:
 
         # Ejemplo de entrada: datos crudos de bronze, sin el target
         sample = self.db.read("bronze", TABLES["train"], order_by="raw_id", limit=20)
-        sample = sample.drop(columns=[TARGET])
+        sample = sample.drop(columns=[TARGET, "raw_id"])
         signature = infer_signature(sample, modelo_completo.predict(sample))
 
         mlflow.set_tracking_uri(tracking_uri)
