@@ -239,6 +239,7 @@ services:
       - MINIO_SECRET_KEY=minio123
     volumes:
       - minio_data:/data
+      - mini_models:/models
     command: server /data --console-address :9001
     healthcheck:
       test: [ "CMD", "mc", "ready", "local" ]
@@ -265,3 +266,4 @@ volumes:
   db_data:
   mlflow_data:
   minio_data:
+  mini_models:
