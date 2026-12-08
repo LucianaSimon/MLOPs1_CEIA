@@ -246,7 +246,16 @@ services:
       - backend
     entrypoint: >
       /bin/sh -c ' sleep 5; /usr/bin/mc alias set s3 http://s3:9000 minio minio123; /usr/bin/mc mb s3/data; exit 0; '
-
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfiles/api/Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+    restart: unless-stopped
+    
 networks:
   backend:
     driver: bridge

@@ -22,6 +22,7 @@ Los componentes principales son:
 | --- | --- | --- |
 | Almacenamiento de datos | PostgreSQL | Tablas de entrada, capas Bronze/Silver/Gold y resultados de inferencia |
 | Procesamiento y entrenamiento | Python, pandas, scikit-learn | Transformaciones, entrenamiento y evaluación |
+| Inferencia Online | FastAPI, Pydantic, Uvicorn | Predicción individual mediante HTTP, validación de entrada y respuesta JSON |
 | Seguimiento y registro | MLflow | Experimentos, parámetros, métricas, artefactos y versiones del modelo |
 | Almacenamiento de objetos | MinIO (compatible con S3) | Bucket `data` disponible en la infraestructura; todavía no integrado al flujo de entrenamiento ni a MLflow |
 | Ejecución aislada | Docker | Empaquetado de dependencias y procesos |
@@ -32,17 +33,19 @@ La principal decisión de diseño es desacoplar el entrenamiento de la inferenci
 
 ## 2. Arquitectura general
 
-### 2.1 Dos flujos con responsabilidades diferentes
+### 2.1 Entrenamiento e inferencia Batch y Online
 
 Entrenamiento: PostgreSQL Bronze → DataCleaner.fit/transform → Silver → FeatureBuilder.transform → Gold → SatisfactionClassifier → MLflow Registry y artefactos.
 
 Inferencia: PostgreSQL Bronze (nuevos pasajeros) → DataCleaner.transform ya ajustado → FeatureBuilder.transform → modelo recuperado de MLflow → PostgreSQL Gold (predicciones).
 
+Inferencia Online: cliente HTTP → FastAPI / Pydantic → MLflow Registry (alias `champion`) → pipeline completo de inferencia → respuesta JSON con predicción y versión.
+
 Esta separación evita que el proceso de inferencia dependa de ejecutar nuevamente la etapa de entrenamiento. También hace explícita la trazabilidad: cada predicción incluye model_version.
 
 ## 3. Docker Compose: servicios e infraestructura
 
-La arquitectura definida en docker-compose.yml contempla seis servicios: los cuatro del flujo de MLOps (postgres, mlflow, trainer y prediction) y dos de almacenamiento de objetos (s3 y create_s3_buckets).
+La arquitectura definida en docker-compose.yml contempla los servicios postgres, mlflow, trainer, prediction y api, los dos de almacenamiento de objetos (s3 y create_s3_buckets) y los servicios de Airflow descritos en la sección 8.
 
 | Servicio | Imagen / construcción | Dependencias | Persistencia / salida |
 | --- | --- | --- | --- |
@@ -50,12 +53,13 @@ La arquitectura definida en docker-compose.yml contempla seis servicios: los cua
 | mlflow | Dockerfiles/mlflow/Dockerfile | PostgreSQL saludable | Volumen mlflow_data; puerto 5000 |
 | trainer | Dockerfiles/trainer/Dockerfile | PostgreSQL y MLflow saludables | Carpeta local ./artifacts montada en /artifacts |
 | prediction | Dockerfiles/prediction/Dockerfile | PostgreSQL y MLflow saludables | Escribe resultados en PostgreSQL |
+| api | Dockerfiles/api/Dockerfile | MLflow disponible para predecir | Puerto 8000; respuesta JSON sin escritura directa en PostgreSQL |
 | s3 | Imagen coollabsio/minio | Ninguna | Puertos 9000 (API) y 9001 (consola); red backend |
 | create_s3_buckets | Imagen coollabsio/minio | Servicio s3 | Crea el bucket `data` al iniciar y finaliza |
 
 ### 3.1 Redes y estado de MinIO
 
-El archivo define una red `backend` (tipo bridge), utilizada por los servicios de MinIO. Los servicios postgres, mlflow, trainer y prediction se comunican entre sí por la red por defecto de Compose.
+El archivo define una red `backend` (tipo bridge), utilizada por los servicios de MinIO. Los servicios postgres, mlflow, trainer, prediction y api se comunican entre sí por la red por defecto de Compose.
 
 MinIO se incorporó a la infraestructura mediante el Pull Request #2, pero por ahora no forma parte del flujo de datos: MLflow guarda sus artefactos en el volumen mlflow_data y el pipeline no escribe en el bucket. Integrarlos (por ejemplo, usar el bucket como destino de artefactos de MLflow) queda como mejora futura. El servicio s3 no tiene volumen configurado, por lo que su contenido no persiste si el contenedor se recrea.
 
@@ -314,7 +318,7 @@ El DAG solo orquesta: qué versión del modelo se usa y cómo se escriben los re
 
 - Docker Desktop con Docker Compose disponible.
 - Git para obtener el repositorio.
-- Puertos locales 5432 (PostgreSQL), 5000 (MLflow), 9000 y 9001 (MinIO) disponibles, o adaptar el mapeo.
+- Puertos locales 5432 (PostgreSQL), 5000 (MLflow), 8000 (API), 9000 y 9001 (MinIO) disponibles, o adaptar el mapeo.
 - La versión integrada del repositorio (rama main) con el servicio prediction para ejecutar inferencia.
 
 > Advertencia: los siguientes comandos asumen que los scripts de inicialización se ejecutan sobre un volumen PostgreSQL nuevo. Si ya existe db_data, los scripts de inicialización no necesariamente se vuelven a ejecutar.
@@ -390,6 +394,16 @@ docker compose exec postgres psql -U postgres -d mlops_ceia -c "SELECT id, predi
 
 El primer conteo debería ser 100 después de preparar los datos de prueba. El segundo comando debe devolver filas solamente después de ejecutar la inferencia correctamente.
 
+### 9.7 Ejecutar inferencia Online
+
+Con PostgreSQL y MLflow levantados y un pipeline completo registrado bajo el alias `champion`, ejecutar:
+
+```bash
+docker compose up -d --build api
+```
+
+Abrir `http://localhost:8000/docs` para probar la API desde Swagger UI. Los requisitos del modelo y un ejemplo completo se detallan en la sección 13.
+
 ## 10. Organización del repositorio
 
 ```text
@@ -415,6 +429,9 @@ MLOPs1_CEIA/
 │   ├── airflow/
 │   │   ├── Dockerfile               # Imagen de Airflow con un venv aparte para el pipeline
 │   │   └── requirements.txt         # Dependencias extra del venv (kagglehub)
+│   ├── api/                         # Servicio de inferencia Online
+│   │   ├── Dockerfile
+│   │   └── requirements.txt
 │   └── prediction/                  # Servicio de inferencia
 │       ├── Dockerfile
 │       └── requirements.txt
@@ -426,6 +443,10 @@ MLOPs1_CEIA/
 │   │   └── batch_predict.py         # Inferencia por lotes diaria
 │   ├── plugins/
 │   └── logs/                        # Se genera al ejecutar Airflow (ignorado por git)
+├── api/
+│   ├── __init__.py
+│   ├── main.py                      # Endpoints REST e integración con MLflow
+│   └── schemas.py                   # Validación de entrada y salida
 ├── pipeline/
 │   ├── config.py                    # Definiciones de columnas y variables
 │   ├── database.py                  # Acceso a PostgreSQL
@@ -456,6 +477,9 @@ La evaluación de esta entrega se enfoca en la ejecución técnica y en la traza
 | Datos de prueba | La tabla de inferencia contiene 100 pasajeros sin satisfaction |
 | Inferencia | prediction procesa esos registros sin reentrenar |
 | Persistencia | La tabla Gold de predicciones incluye id, resultado y versión |
+| API Online | GET /health devuelve HTTP 200; POST /predict devuelve predicción y versión |
+| Validación de entrada | Un valor no convertible a entero en age devuelve HTTP 422 |
+| Consistencia Batch/Online | Mismos datos y misma versión del modelo producen la misma predicción en la prueba realizada |
 | Portabilidad | Los servicios pueden construirse en otro equipo con Docker y datos/modelo inicializados |
 
 ## 12. Decisiones arquitectónicas y justificación
@@ -470,4 +494,121 @@ La evaluación de esta entrega se enfoca en la ejecución técnica y en la traza
 | Inferencia independiente | No necesita volver a entrenar | Requiere modelo y artefactos previamente disponibles |
 | SQL de datos de prueba | Permite demostrar el flujo sin fuente externa nueva | Depende de Bronze Test ya cargado |
 | MinIO (compatible con S3) | Deja lista la base para almacenamiento de objetos y artefactos | Aún no integrado con MLflow ni con el pipeline; sin volumen persistente |
+| API REST independiente | Permite inferencia bajo demanda sin ejecutar Airflow ni reentrenar | Carga el modelo en cada petición; requiere MLflow disponible y un alias compatible |
 | Git con flujo feature → staging → main | Revisión y control de integración mediante Pull Requests | La integración depende de revisión y aprobación |
+
+## 13. API REST de inferencia Online
+
+### 13.1 Objetivo y arquitectura
+
+El servicio `api` permite obtener una predicción individual bajo demanda mediante HTTP, como complemento de la inferencia por lotes. FastAPI define los endpoints, Pydantic valida los datos y Uvicorn ejecuta el servidor. El servicio se construye en una imagen Docker independiente, con las dependencias de inferencia compatibles con las del entrenamiento.
+
+```text
+Cliente HTTP → FastAPI / Pydantic → MLflow Model Registry
+                                        ↓
+                              Alias champion → versión concreta
+                                        ↓
+                        Pipeline: limpieza → features → clasificador
+                                        ↓
+                          Respuesta JSON (id, predicción, versión)
+```
+
+`api/main.py` consulta el alias `champion` mediante `MlflowClient.get_model_version_by_alias`, carga la versión concreta mediante `mlflow.sklearn.load_model` y convierte los datos recibidos en un DataFrame. El pipeline registrado ejecuta las transformaciones y la clasificación mediante `predict()`, sin duplicar la lógica de preprocesamiento ni volver a entrenar. Resolver el alias una sola vez por petición permite devolver la versión efectivamente utilizada.
+
+La API recibe los datos directamente del cliente y no consulta ni escribe las tablas Bronze o Gold. La inferencia Batch conserva su responsabilidad de persistir resultados en PostgreSQL.
+
+### 13.2 Requisitos y puesta en marcha
+
+- PostgreSQL y MLflow deben estar levantados.
+- El modelo `passenger_satisfaction` debe tener el alias `champion` asociado a una versión que contenga el pipeline completo (limpieza, features y clasificador), con la firma de entrada de los datos originales.
+- El puerto local 8000 debe estar disponible.
+
+> Dependencia de integración: esta implementación requiere el cambio de registro del pipeline completo del PR #8. En un entorno con versiones anteriores, verificar que `champion` apunte a un pipeline compatible. Si la nueva versión empata en la métrica de promoción, el alias anterior puede mantenerse y será necesario actualizarlo de forma controlada en MLflow. No se requiere una versión numérica fija.
+
+```bash
+docker compose build api
+docker compose up -d --no-deps api
+docker compose logs api
+```
+
+El contenedor utiliza `MLFLOW_TRACKING_URI=http://mlflow:5000` y comparte la red por defecto de Compose con MLflow. Uvicorn escucha en `0.0.0.0:8000` dentro del contenedor.
+
+### 13.3 Endpoints
+
+| Método | Ruta | Función |
+| --- | --- | --- |
+| GET | `/health` | Verifica que la API responde; no comprueba la disponibilidad de MLflow ni del modelo |
+| POST | `/predict` | Recibe los datos de un pasajero y devuelve su predicción y la versión utilizada |
+| GET | `/docs` | Documentación interactiva Swagger UI |
+
+Abrir `http://localhost:8000/health` para verificar el servicio. La respuesta esperada es:
+
+```json
+{"status": "ok"}
+```
+
+### 13.4 Ejemplo de predicción desde Swagger UI
+
+Abrir `http://localhost:8000/docs`, desplegar `POST /predict`, seleccionar **Try it out**, ingresar el siguiente JSON y presionar **Execute**.
+
+```json
+{
+  "id": 19556,
+  "gender": "Female",
+  "customer_type": "Loyal Customer",
+  "age": 52,
+  "type_of_travel": "Business travel",
+  "class": "Eco",
+  "flight_distance": 160,
+  "inflight_wifi_service": 5,
+  "departure_arrival_time_convenient": 4,
+  "ease_of_online_booking": 3,
+  "gate_location": 4,
+  "food_and_drink": 3,
+  "online_boarding": 4,
+  "seat_comfort": 3,
+  "inflight_entertainment": 5,
+  "on_board_service": 5,
+  "leg_room_service": 5,
+  "baggage_handling": 5,
+  "checkin_service": 2,
+  "inflight_service": 5,
+  "cleanliness": 5,
+  "departure_delay_in_minutes": 50,
+  "arrival_delay_in_minutes": 44.0
+}
+```
+
+Respuesta HTTP 200 obtenida durante la prueba local:
+
+```json
+{
+  "id": 19556,
+  "predicted_satisfaction": "satisfied",
+  "model_version": 3
+}
+```
+
+La versión y el resultado pueden cambiar si se promueve otro modelo. `api/schemas.py` define los 23 campos de entrada y los tres de salida. El campo `class` se conserva en el JSON mediante un alias de Pydantic; `arrival_delay_in_minutes` es obligatorio pero admite `null` para permitir el tratamiento de faltantes por el pipeline.
+
+### 13.5 Pruebas realizadas
+
+| Prueba | Resultado observado |
+| --- | --- |
+| Construcción e inicio del contenedor | Correctos |
+| GET /health | HTTP 200 |
+| Acceso a Swagger UI | Correcto |
+| POST /predict con pasajero 19556 | HTTP 200; satisfied; versión 3 |
+| Comparación con la predicción Batch del mismo pasajero | Coincidencia de resultado y versión |
+| POST /predict con age igual a "abc" | HTTP 422 por validación de Pydantic |
+| Recreación del contenedor y conexión con MLflow | Correctas; predicción en aproximadamente 2 segundos |
+
+La comparación Batch/Online se realizó localmente con el pipeline completo y el script Batch adaptado al alias. Para repetirla después de integrar ambos cambios y ejecutar la inferencia Batch:
+
+```bash
+docker compose exec postgres psql -U postgres -d mlops_ceia -c "SELECT id, predicted_satisfaction, model_version FROM gold.passenger_satisfaction_predictions WHERE id = 19556;"
+```
+
+### 13.6 Alcance y limitaciones
+
+La implementación está orientada a una demostración académica local. Carga el modelo en cada petición para mantener la lógica simple y utilizar la versión vigente del alias; no incorpora caché, autenticación, persistencia de solicitudes ni monitoreo de latencia. Los errores internos devuelven HTTP 500 con detalle de la excepción, apropiado para diagnóstico local pero no para exposición pública. La validación de Pydantic comprueba los campos y tipos declarados, sin imponer todos los rangos y categorías del dominio. La prueba de rendimiento indicada es una observación local, no un benchmark.
