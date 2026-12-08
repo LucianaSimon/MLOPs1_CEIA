@@ -87,7 +87,6 @@ class MedallionPipeline:
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)
         cleaner_path = self.artifacts_dir / CLEANER_FILE
         joblib.dump(cleaner, cleaner_path)
-        self.s3_uploader.upload_file(cleaner_path)
         return self._write("silver", silver)
 
     def silver_to_gold(self) -> dict[str, int]:
@@ -119,8 +118,6 @@ class MedallionPipeline:
             model_path,
         )
         metrics_path.write_text(json.dumps(metrics, indent=2))
-        self.s3_uploader.upload_file(model_path)
-        self.s3_uploader.upload_file(metrics_path)
         return metrics
 
     def register_model(self) -> str | None:
@@ -156,6 +153,16 @@ class MedallionPipeline:
             )
             mlflow.log_artifact(self.artifacts_dir / MODEL_FILE)
             print(f"Experimento {EXPERIMENT} registrado en {tracking_uri}")
+
+            # Subir artefactos a S3 posterior a la ejecución y registro exitoso de MLflow
+            cleaner_path = self.artifacts_dir / CLEANER_FILE
+            model_path = self.artifacts_dir / MODEL_FILE
+            metrics_path = self.artifacts_dir / METRICS_FILE
+
+            self.s3_uploader.upload_file(cleaner_path)
+            self.s3_uploader.upload_file(model_path)
+            self.s3_uploader.upload_file(metrics_path)
+
             return run.info.run_id
 
     def promote_if_better(self, run_id: str) -> bool:
