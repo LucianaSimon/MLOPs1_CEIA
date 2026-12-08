@@ -55,12 +55,14 @@ El primer beneficio es tener un **estimado de la performance del servicio**. Con
 
 El segundo beneficio viene del análisis: nos dice **qué características influyen más en la satisfacción final**, y eso permite invertir en ellas de manera específica en lugar de repartir el presupuesto entre todos los servicios. Al calcular la importancia por permutación del Random Forest (cuánto empeora el F<sub>0,5</sub> en test si desordenamos cada variable), vemos que las que más pesan son el tipo de viaje (0,142), el wifi a bordo (0,136), el tipo de cliente (0,058), el embarque online (0,050), el check-in (0,040), el manejo del equipaje (0,038) y la comodidad del asiento (0,033).
 
-De acá sacamos algunas conclusiones:
+Del análisis salieron algunos insights que podrían ser útiles para el negocio. Por ejemplo:
 
 - El **wifi a bordo** es de las variables más importantes y, a la vez, el servicio peor calificado (2,81 de 5 en promedio, sin contar los `No aplica`). Es el lugar más claro donde invertir.
 - El **embarque online** y el **check-in** también pesan mucho y tienen calificaciones apenas por encima de 3,3, así que tienen margen para mejorar.
 - `Gate location` y la conveniencia de los horarios casi no se relacionan con la satisfacción, así que invertir en ellos probablemente no cambie demasiado la percepción final.
 - Hay segmentos con muy baja satisfacción: sólo el 10 % de los que viajan por motivos personales, el 19 % de los de clase `Eco` y el 24 % de los clientes no leales quedan satisfechos. Son los grupos donde conviene enfocar las acciones.
+
+Mantener el sistema y ver cómo evolucionan estos valores también podría servir dashboards o cualquier otro sistema de control.
 
 Además, como el modelo se reentrena con datos nuevos (DAG `train_passenger_satisfaction`), después de invertir en un servicio podemos ver si cambia la satisfacción estimada y si cambia el peso de esa variable en el modelo.
 
