@@ -1,0 +1,24 @@
+services:
+  dashboard:
+    build:
+      context: .
+      dockerfile: Dockerfiles/dashboard/Dockerfile
+    ports:
+      - "127.0.0.1:8001:8001"
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-mlops_ceia}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_HTTP_REQUEST_TIMEOUT: 15
+      MLFLOW_HTTP_REQUEST_MAX_RETRIES: 0
+      API_URL: http://api:8000
+      AIRFLOW_URL: http://airflow-apiserver:8080
+    networks:
+      - existing
+networks:
+  existing:
+    external: true
+    name: ${MLOPS_NETWORK:-mlops1_ceia_default}
