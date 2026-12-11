@@ -7,21 +7,21 @@ x-airflow-common: &airflow-common
   environment: &airflow-common-env
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
     AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
-    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://postgres:postgres@postgres:5432/airflow_db
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:?Falta el .env}:${POSTGRES_PASSWORD:?Falta el .env}@postgres:5432/airflow_db
     AIRFLOW__CORE__FERNET_KEY: ''
     AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
     AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
     AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
     # Secreto compartido: el api-server firma los tokens con los que el scheduler ejecuta tareas
-    AIRFLOW__API_AUTH__JWT_SECRET: mlops_ceia_airflow_jwt_secret
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?Falta el .env}
     AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: 'true'
     # /opt/airflow contiene el paquete pipeline/ montado; el venv de external_python hereda estas variables
     PYTHONPATH: /opt/airflow
     POSTGRES_HOST: postgres
     POSTGRES_PORT: 5432
     POSTGRES_DB: mlops_ceia
-    POSTGRES_USER: postgres
-    POSTGRES_PASSWORD: postgres
+    POSTGRES_USER: ${POSTGRES_USER:?Falta el .env}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Falta el .env}
     MLFLOW_TRACKING_URI: http://mlflow:5000
     ARTIFACTS_DIR: /opt/airflow/artifacts
     LOCAL_DATASETS_DIR: /opt/airflow/datasets
@@ -30,8 +30,8 @@ x-airflow-common: &airflow-common
     KAGGLE_KEY: ${KAGGLE_KEY:-}
     GIT_PYTHON_REFRESH: quiet
     MINIO_ENDPOINT: http://s3:9000
-    MINIO_ACCESS_KEY: minio
-    MINIO_SECRET_KEY: minio123
+    MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?Falta el .env}
+    MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?Falta el .env}
     MINIO_BUCKET: models
   volumes:
     - ./airflow/dags:/opt/airflow/dags
@@ -60,14 +60,14 @@ services:
       #  - backend
       environment:
         - POSTGRES_DB=mlops_ceia
-        - POSTGRES_USER=postgres
-        - POSTGRES_PASSWORD=postgres
+        - POSTGRES_USER=${POSTGRES_USER:?Falta el .env}
+        - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?Falta el .env}
       volumes:
         - db_data:/var/lib/postgresql/data
       # -h localhost: durante la carga de bronze (initdb) Postgres solo escucha por socket,
       # así que el healthcheck recién pasa cuando los scripts de init terminaron
       healthcheck:
-        test: ["CMD", "pg_isready", "-h", "localhost", "-U", "postgres", "-d", "mlops_ceia"]
+        test: ["CMD", "pg_isready", "-h", "localhost", "-U", "${POSTGRES_USER:?Falta el .env}", "-d", "mlops_ceia"]
         interval: 5s
         timeout: 5s
         retries: 20
@@ -88,14 +88,14 @@ services:
         - POSTGRES_HOST=postgres
         - POSTGRES_PORT=5432
         - POSTGRES_DB=mlops_ceia
-        - POSTGRES_USER=postgres
-        - POSTGRES_PASSWORD=postgres
+        - POSTGRES_USER=${POSTGRES_USER:?Falta el .env}
+        - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?Falta el .env}
         - ARTIFACTS_DIR=/artifacts
         - MLFLOW_TRACKING_URI=http://mlflow:5000
         - GIT_PYTHON_REFRESH=quiet
         - MINIO_ENDPOINT=http://s3:9000
-        - MINIO_ACCESS_KEY=minio
-        - MINIO_SECRET_KEY=minio123
+        - MINIO_ACCESS_KEY=${MINIO_ACCESS_KEY:?Falta el .env}
+        - MINIO_SECRET_KEY=${MINIO_SECRET_KEY:?Falta el .env}
         - MINIO_BUCKET=models
       volumes:
         - ./artifacts:/artifacts
@@ -114,7 +114,7 @@ services:
         - "5000:5000"
       environment:
         - MLFLOW_SERVER_ALLOWED_HOSTS=*
-        - MLFLOW_BACKEND_STORE_URI=postgresql+psycopg2://postgres:postgres@postgres:5432/mlflow_db
+        - MLFLOW_BACKEND_STORE_URI=postgresql+psycopg2://${POSTGRES_USER:?Falta el .env}:${POSTGRES_PASSWORD:?Falta el .env}@postgres:5432/mlflow_db
       command:
         - /bin/bash
         - -c
@@ -123,7 +123,7 @@ services:
           exec mlflow server \
             --host 0.0.0.0 \
             --port 5000 \
-            --backend-store-uri postgresql+psycopg2://postgres:postgres@postgres:5432/mlflow_db \
+            --backend-store-uri postgresql+psycopg2://${POSTGRES_USER:?Falta el .env}:${POSTGRES_PASSWORD:?Falta el .env}@postgres:5432/mlflow_db \
             --serve-artifacts \
             --artifacts-destination /mlflow/artifacts
       volumes:
@@ -150,8 +150,8 @@ services:
       - POSTGRES_HOST=postgres
       - POSTGRES_PORT=5432
       - POSTGRES_DB=mlops_ceia
-      - POSTGRES_USER=postgres
-      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_USER=${POSTGRES_USER:?Falta el .env}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?Falta el .env}
       - MLFLOW_TRACKING_URI=http://mlflow:5000
       - GIT_PYTHON_REFRESH=quiet
 
@@ -170,8 +170,8 @@ services:
       <<: *airflow-common-env
       _AIRFLOW_DB_MIGRATE: 'true'
       _AIRFLOW_WWW_USER_CREATE: 'true'
-      _AIRFLOW_WWW_USER_USERNAME: airflow
-      _AIRFLOW_WWW_USER_PASSWORD: airflow
+      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_ADMIN_USER:?Falta el .env}
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?Falta el .env}
     user: "0:0"
 
   airflow-apiserver:
@@ -235,8 +235,8 @@ services:
       - default
       - backend
     environment:
-      - MINIO_ACCESS_KEY=minio
-      - MINIO_SECRET_KEY=minio123
+      - MINIO_ACCESS_KEY=${MINIO_ACCESS_KEY:?Falta el .env}
+      - MINIO_SECRET_KEY=${MINIO_SECRET_KEY:?Falta el .env}
     volumes:
       - minio_data:/data
       - mini_models:/models
@@ -256,7 +256,7 @@ services:
       - default
       - backend
     entrypoint: >
-      /bin/sh -c ' sleep 5; /usr/bin/mc alias set s3 http://s3:9000 minio minio123; /usr/bin/mc mb --ignore-existing s3/data; /usr/bin/mc mb --ignore-existing s3/models; exit 0; '
+      /bin/sh -c ' sleep 5; /usr/bin/mc alias set s3 http://s3:9000 ${MINIO_ACCESS_KEY:?Falta el .env} ${MINIO_SECRET_KEY:?Falta el .env}; /usr/bin/mc mb --ignore-existing s3/data; /usr/bin/mc mb --ignore-existing s3/models; exit 0; '
 
 networks:
   backend:

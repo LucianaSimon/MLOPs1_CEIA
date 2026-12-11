@@ -199,13 +199,21 @@ docker compose exec postgres psql -U postgres -c "CREATE DATABASE airflow_db;"
 
 #### Levantar los servicios
 
+Las credenciales de los servicios (PostgreSQL, MinIO y Airflow) se leen de un archivo `.env` en la raíz, que no se sube al repositorio. Antes del primer arranque se crea a partir del ejemplo:
+
 ```bash
+cp .env.example .env
 docker compose up -d --build postgres mlflow airflow-apiserver airflow-scheduler airflow-dag-processor
 ```
 
+Notas sobre las credenciales:
+
+- Los comandos de este README usan los valores de `.env.example` (por ejemplo, el usuario `postgres` en `psql -U postgres`). Si se cambian en el `.env`, hay que ajustarlos.
+- PostgreSQL toma el usuario y la contraseña solo la primera vez que se crea su volumen. Si se cambian después del primer arranque, hay que recrear los volúmenes con `docker compose down -v`, que borra los datos.
+
 #### Descarga de Kaggle
 
-La ingesta puede descargar el dataset de Kaggle. Es público, así que funciona sin credenciales. Si hicieran falta, se definen en un archivo `.env` en la raíz del repositorio, que Compose lee automáticamente:
+La ingesta puede descargar el dataset de Kaggle. Es público, así que funciona sin credenciales. Si hicieran falta, se agregan al mismo archivo `.env`:
 
 ```text
 KAGGLE_USERNAME=tu_usuario
@@ -324,6 +332,9 @@ El DAG solo orquesta: qué versión del modelo se usa y cómo se escriben los re
 ```bash
 git clone https://github.com/LucianaSimon/MLOPs1_CEIA.git
 cd MLOPs1_CEIA
+
+# Crear el archivo de credenciales a partir del ejemplo (en Windows: copy .env.example .env)
+cp .env.example .env
 
 # Levantar base de datos y servidor MLflow
 docker compose up -d --build postgres mlflow
