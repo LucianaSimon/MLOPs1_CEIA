@@ -28,6 +28,7 @@ from pipeline.cleaning import DataCleaner
 from pipeline.config import FEATURES, ID_COLUMN, TABLES, TARGET
 from pipeline.database import Database
 from pipeline.features import FeatureBuilder
+from pipeline.s3 import S3Uploader
 from pipeline.training import SatisfactionClassifier, build_inference_pipeline
 
 EXPERIMENT = "passenger_satisfaction"
@@ -57,9 +58,10 @@ class MedallionPipeline:
     promote_if_better mueve el alias champion a esa versión si mejora PROMOTION_METRIC.
     """
 
-    def __init__(self, db: Database, artifacts_dir: Path):
+    def __init__(self, db: Database, artifacts_dir: Path, s3_uploader: S3Uploader | None = None):
         self.db = db
         self.artifacts_dir = Path(artifacts_dir)
+        self.s3_uploader = s3_uploader or S3Uploader()
 
     @classmethod
     def from_env(cls) -> "MedallionPipeline":
@@ -83,7 +85,8 @@ class MedallionPipeline:
         silver = {split: cleaner.transform(df) for split, df in bronze.items()}
 
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)
-        joblib.dump(cleaner, self.artifacts_dir / CLEANER_FILE)
+        cleaner_path = self.artifacts_dir / CLEANER_FILE
+        joblib.dump(cleaner, cleaner_path)
         return self._write("silver", silver)
 
     def silver_to_gold(self) -> dict[str, int]:
@@ -102,15 +105,19 @@ class MedallionPipeline:
         classifier.fit(gold["train"])
         metrics["test"] = classifier.evaluate(gold["test"])
 
+        cleaner_path = self.artifacts_dir / CLEANER_FILE
+        model_path = self.artifacts_dir / MODEL_FILE
+        metrics_path = self.artifacts_dir / METRICS_FILE
+
         joblib.dump(
             {
-                "cleaner": joblib.load(self.artifacts_dir / CLEANER_FILE),
+                "cleaner": joblib.load(cleaner_path),
                 "builder": FeatureBuilder(),
                 "classifier": classifier,
             },
-            self.artifacts_dir / MODEL_FILE,
+            model_path,
         )
-        (self.artifacts_dir / METRICS_FILE).write_text(json.dumps(metrics, indent=2))
+        metrics_path.write_text(json.dumps(metrics, indent=2))
         return metrics
 
     def register_model(self) -> str | None:
@@ -161,6 +168,16 @@ class MedallionPipeline:
             # Se mantiene mientras predictions.py lo siga usando
             mlflow.log_artifact(self.artifacts_dir / MODEL_FILE)
             print(f"Experimento {EXPERIMENT} registrado en {tracking_uri}")
+
+            # Subir artefactos a S3 posterior a la ejecución y registro exitoso de MLflow
+            cleaner_path = self.artifacts_dir / CLEANER_FILE
+            model_path = self.artifacts_dir / MODEL_FILE
+            metrics_path = self.artifacts_dir / METRICS_FILE
+
+            self.s3_uploader.upload_file(cleaner_path)
+            self.s3_uploader.upload_file(model_path)
+            self.s3_uploader.upload_file(metrics_path)
+
             return run.info.run_id
 
     def promote_if_better(self, run_id: str) -> bool:
