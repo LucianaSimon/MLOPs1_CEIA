@@ -25,11 +25,11 @@ from mlflow.models import infer_signature
 from mlflow.tracking import MlflowClient
 
 from pipeline.cleaning import DataCleaner
-from pipeline.config import FEATURES, ID_COLUMN, TABLES
+from pipeline.config import FEATURES, ID_COLUMN, TABLES, TARGET
 from pipeline.database import Database
 from pipeline.features import FeatureBuilder
 from pipeline.s3 import S3Uploader
-from pipeline.training import SatisfactionClassifier
+from pipeline.training import SatisfactionClassifier, build_inference_pipeline
 
 EXPERIMENT = "passenger_satisfaction"
 
@@ -121,36 +121,51 @@ class MedallionPipeline:
         return metrics
 
     def register_model(self) -> str | None:
-        """Registra parámetros, métricas y modelo en MLflow. Devuelve el run_id de MLflow."""
+        """Registra en MLflow el modelo completo (limpieza + features + clasificador).
+
+        El modelo registrado recibe datos crudos de bronze y devuelve la predicción,
+        así la inferencia no necesita aplicar transformaciones a mano.
+        Devuelve el run_id de MLflow.
+        """
         tracking_uri = os.environ.get("MLFLOW_TRACKING_URI")
         if not tracking_uri:
             print("MLFLOW_TRACKING_URI no está definido: no se registra el experimento")
             return None
 
-        classifier = joblib.load(self.artifacts_dir / MODEL_FILE)["classifier"]
-        metrics = json.loads((self.artifacts_dir / METRICS_FILE).read_text())
+        # Cargar las tres piezas ya entrenadas
+        artefactos = joblib.load(self.artifacts_dir / MODEL_FILE)
+        classifier = artefactos["classifier"]
 
-        sample = self.db.read("gold", TABLES["train"], order_by=ID_COLUMN, limit=20)
-        signature = infer_signature(sample[FEATURES], classifier.predict(sample))
+        # Encadenarlas en un único Pipeline (no se vuelve a entrenar nada)
+        modelo_completo = build_inference_pipeline(artefactos["cleaner"], artefactos["builder"], classifier)
+
+        metrics = json.loads((self.artifacts_dir / METRICS_FILE).read_text())
         flat_metrics = {
             f"{split}_{name}": float(value)
             for split, values in metrics.items()
             for name, value in values.items()
         }
 
+        # Ejemplo de entrada: datos crudos de bronze, sin el target
+        sample = self.db.read("bronze", TABLES["train"], order_by="raw_id", limit=20)
+        sample = sample.drop(columns=[TARGET, "raw_id"])
+        signature = infer_signature(sample, modelo_completo.predict(sample))
+
         mlflow.set_tracking_uri(tracking_uri)
         mlflow.set_experiment(EXPERIMENT)
         with mlflow.start_run() as run:
             mlflow.log_params(classifier.logged_params())
             mlflow.log_metrics(flat_metrics)
+            # (D) Registrar el modelo completo
             mlflow.sklearn.log_model(
-                classifier.pipeline,
+                modelo_completo,
                 name="satisfaction_model",
                 signature=signature,
-                input_example=sample[FEATURES],
+                input_example=sample,
                 serialization_format="cloudpickle",
                 registered_model_name=EXPERIMENT,
             )
+            # Se mantiene mientras predictions.py lo siga usando
             mlflow.log_artifact(self.artifacts_dir / MODEL_FILE)
             print(f"Experimento {EXPERIMENT} registrado en {tracking_uri}")
 
