@@ -1,10 +1,8 @@
-import joblib
 import mlflow
 import pandas as pd
 import os
 
 from mlflow.tracking import MlflowClient
-from pipeline.config import FEATURES
 from pipeline.database import Database
 
 
@@ -17,43 +15,31 @@ MLFLOW_URI = os.environ.get(
     "http://localhost:5000"
 )
 MODEL_NAME = "passenger_satisfaction"
-MODEL_VERSION = "1"
+MODEL_ALIAS = "champion"
 
 mlflow.set_tracking_uri(MLFLOW_URI)
 
 
 # ============================================================
-# 2. RECUPERAR MODELO Y TRANSFORMADORES DESDE MLFLOW
+# 2. RECUPERAR PIPELINE COMPLETO DESDE MLFLOW
 # ============================================================
 
 client = MlflowClient()
 
-version = client.get_model_version(
+version = client.get_model_version_by_alias(
     name=MODEL_NAME,
-    version=MODEL_VERSION
+    alias=MODEL_ALIAS
 )
 
 print("Versión del modelo:", version.version)
 print("ID del entrenamiento:", version.run_id)
 
-# Recuperar Random Forest
+# Recuperar pipeline completo de inferencia
 modelo = mlflow.sklearn.load_model(
-    f"models:/{MODEL_NAME}/{MODEL_VERSION}"
+    f"models:/{MODEL_NAME}/{version.version}"
 )
 
-# Descargar los transformadores del mismo entrenamiento
-ruta_artefactos = mlflow.artifacts.download_artifacts(
-    run_id=version.run_id,
-    artifact_path="model.joblib"
-)
-
-artefactos = joblib.load(ruta_artefactos)
-
-cleaner = artefactos["cleaner"]
-builder = artefactos["builder"]
-
-print("Modelo y transformadores recuperados correctamente")
-
+print("Pipeline completo recuperado correctamente")
 
 # ============================================================
 # 3. LEER PASAJEROS NUEVOS DESDE POSTGRESQL
@@ -69,29 +55,13 @@ pasajeros = db.read(
 print("Pasajeros recuperados:", len(pasajeros))
 
 
-# ============================================================
-# 4. TRANSFORMACIÓN BRONZE → SILVER
-# ============================================================
-
-silver = cleaner.transform(pasajeros)
-
-print("Pasajeros en Silver:", len(silver))
 
 
 # ============================================================
-# 5. TRANSFORMACIÓN SILVER → GOLD
+# 4. REALIZAR PREDICCIONES
 # ============================================================
 
-gold = builder.transform(silver)
-
-print("Pasajeros en Gold:", len(gold))
-
-
-# ============================================================
-# 6. REALIZAR PREDICCIONES
-# ============================================================
-
-X = gold[FEATURES]
+X = pasajeros.drop(columns=["raw_id"], errors="ignore")
 
 predicciones = modelo.predict(X)
 
@@ -99,11 +69,11 @@ print("Predicciones realizadas:", len(predicciones))
 
 
 # ============================================================
-# 7. PREPARAR RESULTADOS
+# 5. PREPARAR RESULTADOS
 # ============================================================
 
 resultados = pd.DataFrame({
-    "id": gold["id"].to_numpy(),
+    "id": pasajeros["id"].to_numpy(),
     "predicted_satisfaction": predicciones,
     "model_version": int(version.version)
 })
@@ -112,7 +82,7 @@ print(resultados.head(10))
 
 
 # ============================================================
-# 8. GUARDAR PREDICCIONES EN POSTGRESQL
+# 6. GUARDAR PREDICCIONES EN POSTGRESQL
 # ============================================================
 
 db.write(
