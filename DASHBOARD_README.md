@@ -11,7 +11,7 @@ No reemplaza la API REST ni la inferencia Batch del proyecto principal.
 ## 2. Requisitos previos
 
 - Docker Desktop con Docker Compose v2.
-- Archivos del dashboard incorporados en la raíz del repositorio, disponibles en la rama `feature/interactive_demo` una vez publicada.
+- Archivos del dashboard incorporados en la raíz del repositorio.
 - Infraestructura principal en ejecución: PostgreSQL, MLflow y API REST. Airflow debe estar activo para visualizar su disponibilidad.
 - Modelo `passenger_satisfaction` registrado en MLflow, con alias `champion` asociado al pipeline completo (`cleaner`, `features`, `model`).
 - Tabla `bronze.passenger_satisfaction_predict` con pasajeros disponibles.
@@ -36,7 +36,10 @@ El dashboard utiliza por defecto la red `mlops1_ceia_default`. Si la instalació
 $env:MLOPS_NETWORK = 'nombre_real_de_la_red'
 ```
 
-Si las credenciales locales de PostgreSQL difieren de las predeterminadas del proyecto, configurar `POSTGRES_DB`, `POSTGRES_USER` y `POSTGRES_PASSWORD` en el entorno o archivo `.env` local. No publicar credenciales privadas.
+El dashboard utiliza el mismo archivo .env que la infraestructura principal. Si todavía no existe, crearlo a partir de .env.example siguiendo las instrucciones del README principal.
+Las variables POSTGRES_USER y POSTGRES_PASSWORD son obligatorias. La variable POSTGRES_DB es opcional y utiliza mlops_ceia por defecto.
+
+No publicar ni versionar el archivo .env.
 
 ### 3.2. Construir e iniciar el dashboard
 
