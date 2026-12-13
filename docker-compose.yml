@@ -258,6 +258,16 @@ services:
     entrypoint: >
       /bin/sh -c ' sleep 5; /usr/bin/mc alias set s3 http://s3:9000 ${MINIO_ACCESS_KEY:?Falta el .env} ${MINIO_SECRET_KEY:?Falta el .env}; /usr/bin/mc mb --ignore-existing s3/data; /usr/bin/mc mb --ignore-existing s3/models; exit 0; '
 
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfiles/api/Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+    restart: unless-stopped
+
 networks:
   backend:
     driver: bridge
