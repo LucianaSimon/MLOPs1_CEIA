@@ -25,10 +25,11 @@ from mlflow.models import infer_signature
 from mlflow.tracking import MlflowClient
 
 from pipeline.cleaning import DataCleaner
-from pipeline.config import FEATURES, ID_COLUMN, TABLES
+from pipeline.config import FEATURES, ID_COLUMN, TABLES, TARGET
 from pipeline.database import Database
 from pipeline.features import FeatureBuilder
-from pipeline.training import SatisfactionClassifier
+from pipeline.s3 import S3Uploader
+from pipeline.training import SatisfactionClassifier, build_inference_pipeline
 
 EXPERIMENT = "passenger_satisfaction"
 
@@ -57,9 +58,10 @@ class MedallionPipeline:
     promote_if_better mueve el alias champion a esa versión si mejora PROMOTION_METRIC.
     """
 
-    def __init__(self, db: Database, artifacts_dir: Path):
+    def __init__(self, db: Database, artifacts_dir: Path, s3_uploader: S3Uploader | None = None):
         self.db = db
         self.artifacts_dir = Path(artifacts_dir)
+        self.s3_uploader = s3_uploader or S3Uploader()
 
     @classmethod
     def from_env(cls) -> "MedallionPipeline":
@@ -83,7 +85,8 @@ class MedallionPipeline:
         silver = {split: cleaner.transform(df) for split, df in bronze.items()}
 
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)
-        joblib.dump(cleaner, self.artifacts_dir / CLEANER_FILE)
+        cleaner_path = self.artifacts_dir / CLEANER_FILE
+        joblib.dump(cleaner, cleaner_path)
         return self._write("silver", silver)
 
     def silver_to_gold(self) -> dict[str, int]:
@@ -102,50 +105,79 @@ class MedallionPipeline:
         classifier.fit(gold["train"])
         metrics["test"] = classifier.evaluate(gold["test"])
 
+        cleaner_path = self.artifacts_dir / CLEANER_FILE
+        model_path = self.artifacts_dir / MODEL_FILE
+        metrics_path = self.artifacts_dir / METRICS_FILE
+
         joblib.dump(
             {
-                "cleaner": joblib.load(self.artifacts_dir / CLEANER_FILE),
+                "cleaner": joblib.load(cleaner_path),
                 "builder": FeatureBuilder(),
                 "classifier": classifier,
             },
-            self.artifacts_dir / MODEL_FILE,
+            model_path,
         )
-        (self.artifacts_dir / METRICS_FILE).write_text(json.dumps(metrics, indent=2))
+        metrics_path.write_text(json.dumps(metrics, indent=2))
         return metrics
 
     def register_model(self) -> str | None:
-        """Registra parámetros, métricas y modelo en MLflow. Devuelve el run_id de MLflow."""
+        """Registra en MLflow el modelo completo (limpieza + features + clasificador).
+
+        El modelo registrado recibe datos crudos de bronze y devuelve la predicción,
+        así la inferencia no necesita aplicar transformaciones a mano.
+        Devuelve el run_id de MLflow.
+        """
         tracking_uri = os.environ.get("MLFLOW_TRACKING_URI")
         if not tracking_uri:
             print("MLFLOW_TRACKING_URI no está definido: no se registra el experimento")
             return None
 
-        classifier = joblib.load(self.artifacts_dir / MODEL_FILE)["classifier"]
-        metrics = json.loads((self.artifacts_dir / METRICS_FILE).read_text())
+        # Cargar las tres piezas ya entrenadas
+        artefactos = joblib.load(self.artifacts_dir / MODEL_FILE)
+        classifier = artefactos["classifier"]
 
-        sample = self.db.read("gold", TABLES["train"], order_by=ID_COLUMN, limit=20)
-        signature = infer_signature(sample[FEATURES], classifier.predict(sample))
+        # Encadenarlas en un único Pipeline (no se vuelve a entrenar nada)
+        modelo_completo = build_inference_pipeline(artefactos["cleaner"], artefactos["builder"], classifier)
+
+        metrics = json.loads((self.artifacts_dir / METRICS_FILE).read_text())
         flat_metrics = {
             f"{split}_{name}": float(value)
             for split, values in metrics.items()
             for name, value in values.items()
         }
 
+        # Ejemplo de entrada: datos crudos de bronze, sin el target
+        sample = self.db.read("bronze", TABLES["train"], order_by="raw_id", limit=20)
+        sample = sample.drop(columns=[TARGET, "raw_id"])
+        signature = infer_signature(sample, modelo_completo.predict(sample))
+
         mlflow.set_tracking_uri(tracking_uri)
         mlflow.set_experiment(EXPERIMENT)
         with mlflow.start_run() as run:
             mlflow.log_params(classifier.logged_params())
             mlflow.log_metrics(flat_metrics)
+            # (D) Registrar el modelo completo
             mlflow.sklearn.log_model(
-                classifier.pipeline,
+                modelo_completo,
                 name="satisfaction_model",
                 signature=signature,
-                input_example=sample[FEATURES],
+                input_example=sample,
                 serialization_format="cloudpickle",
                 registered_model_name=EXPERIMENT,
             )
+            # Se mantiene mientras predictions.py lo siga usando
             mlflow.log_artifact(self.artifacts_dir / MODEL_FILE)
             print(f"Experimento {EXPERIMENT} registrado en {tracking_uri}")
+
+            # Subir artefactos a S3 posterior a la ejecución y registro exitoso de MLflow
+            cleaner_path = self.artifacts_dir / CLEANER_FILE
+            model_path = self.artifacts_dir / MODEL_FILE
+            metrics_path = self.artifacts_dir / METRICS_FILE
+
+            self.s3_uploader.upload_file(cleaner_path)
+            self.s3_uploader.upload_file(model_path)
+            self.s3_uploader.upload_file(metrics_path)
+
             return run.info.run_id
 
     def promote_if_better(self, run_id: str) -> bool:
