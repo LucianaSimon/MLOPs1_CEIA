@@ -24,12 +24,14 @@ Los componentes principales son:
 | Procesamiento y entrenamiento | Python, pandas, scikit-learn | Transformaciones, entrenamiento y evaluación |
 | Inferencia Online | FastAPI, Pydantic, Uvicorn | Predicción individual mediante HTTP, validación de entrada y respuesta JSON |
 | Seguimiento y registro | MLflow | Experimentos, parámetros, métricas, artefactos y versiones del modelo |
-| Almacenamiento de objetos | MinIO (compatible con S3) | Bucket `data` disponible en la infraestructura; todavía no integrado al flujo de entrenamiento ni a MLflow |
+| Almacenamiento de objetos | MinIO (compatible con S3) | Buckets `data` y `models`; copia de artefactos del entrenamiento en `models` |
+| Orquestación | Apache Airflow | DAGs de ingesta, entrenamiento, promoción e inferencia Batch |
+| Dashboard interactivo | FastAPI, HTML, CSS y JavaScript | Demostración y diagnóstico de inferencia |
 | Ejecución aislada | Docker | Empaquetado de dependencias y procesos |
 | Coordinación de servicios | Docker Compose | Construcción, redes, variables de entorno, dependencias y volúmenes |
 | Versionado e integración | Git y GitHub | Ramas de trabajo, commits y Pull Requests |
 
-La principal decisión de diseño es desacoplar el entrenamiento de la inferencia. El proceso de predicción no vuelve a entrenar: recupera un modelo registrado y los transformadores correspondientes a la misma corrida.
+La principal decisión de diseño es desacoplar el entrenamiento de la inferencia. El proceso de predicción no vuelve a entrenar: recupera el pipeline completo registrado, con sus transformadores y clasificador.
 
 ## 2. Arquitectura general
 
@@ -37,9 +39,11 @@ La principal decisión de diseño es desacoplar el entrenamiento de la inferenci
 
 Entrenamiento: PostgreSQL Bronze → DataCleaner.fit/transform → Silver → FeatureBuilder.transform → Gold → SatisfactionClassifier → MLflow Registry y artefactos.
 
-Inferencia: PostgreSQL Bronze (nuevos pasajeros) → DataCleaner.transform ya ajustado → FeatureBuilder.transform → modelo recuperado de MLflow → PostgreSQL Gold (predicciones).
+Inferencia Batch: PostgreSQL Bronze (nuevos pasajeros) → resolución de `champion` en MLflow → pipeline completo (limpieza, features y clasificador) → PostgreSQL Gold (predicciones).
 
 Inferencia Online: cliente HTTP → FastAPI / Pydantic → MLflow Registry (alias `champion`) → pipeline completo de inferencia → respuesta JSON con predicción y versión.
+
+Dashboard: consulta de Bronze y Gold, inferencia mediante API REST y diagnóstico directo del pipeline registrado. Airflow orquesta los procesos Batch; MinIO conserva copias de artefactos del entrenamiento.
 
 Esta separación evita que el proceso de inferencia dependa de ejecutar nuevamente la etapa de entrenamiento. También hace explícita la trazabilidad: cada predicción incluye model_version.
 
@@ -54,14 +58,16 @@ La arquitectura definida en docker-compose.yml contempla los servicios postgres,
 | trainer | Dockerfiles/trainer/Dockerfile | PostgreSQL y MLflow saludables | Carpeta local ./artifacts montada en /artifacts |
 | prediction | Dockerfiles/prediction/Dockerfile | PostgreSQL y MLflow saludables | Escribe resultados en PostgreSQL |
 | api | Dockerfiles/api/Dockerfile | MLflow disponible para predecir | Puerto 8000; respuesta JSON sin escritura directa en PostgreSQL |
-| s3 | Imagen coollabsio/minio | Ninguna | Puertos 9000 (API) y 9001 (consola); red backend |
-| create_s3_buckets | Imagen coollabsio/minio | Servicio s3 | Crea el bucket `data` al iniciar y finaliza |
+| s3 | Imagen coollabsio/minio | Ninguna | Puertos 9000 (API) y 9001 (consola); red default y backend; volúmenes `minio_data` y `mini_models` |
+| create_s3_buckets | Imagen coollabsio/minio | Servicio s3 | Crea los buckets `data` y `models` al iniciar y finaliza |
 
 ### 3.1 Redes y estado de MinIO
 
-El archivo define una red `backend` (tipo bridge), utilizada por los servicios de MinIO. Los servicios postgres, mlflow, trainer, prediction y api se comunican entre sí por la red por defecto de Compose.
+MinIO comparte la red por defecto con los consumidores del pipeline y utiliza también la red `backend`. El dashboard se ejecuta mediante un Compose separado y se conecta a la red existente del proyecto.
 
-MinIO se incorporó a la infraestructura mediante el Pull Request #2, pero por ahora no forma parte del flujo de datos: MLflow guarda sus artefactos en el volumen mlflow_data y el pipeline no escribe en el bucket. Integrarlos (por ejemplo, usar el bucket como destino de artefactos de MLflow) queda como mejora futura. El servicio s3 no tiene volumen configurado, por lo que su contenido no persiste si el contenedor se recrea.
+El pipeline intenta subir `cleaner.joblib`, `model.joblib` y `metrics.json` al bucket `models` mediante `S3Uploader` después del registro del modelo en MLflow. El bucket `data` queda disponible. Las credenciales de MinIO se pasan desde `.env` al trainer y a Airflow. Los volúmenes `minio_data:/data` y `mini_models:/models` están definidos; el servidor utiliza `/data` como directorio de datos.
+
+MLflow conserva sus propios artefactos en `mlflow_data`: MinIO es complementario, no el backend de artefactos de MLflow. Las copias en MinIO utilizan nombres fijos y pueden sobrescribirse; una subida fallida devuelve `False` y no impide por sí sola la promoción del modelo.
 
 ## 4. PostgreSQL y arquitectura Medallion
 
@@ -83,7 +89,7 @@ pipeline/features.py implementa FeatureBuilder, que construye y selecciona las c
 
 ### 4.2 Comportamiento de escritura
 
-pipeline/database.py encapsula la lectura/escritura SQL. Su método write utiliza reemplazo de tabla (if_exists="replace"). Por lo tanto, las tablas de salida se regeneran en cada ejecución: no existe todavía un mecanismo de actualización incremental ni de conservación histórica de predicciones.
+pipeline/database.py encapsula la lectura/escritura SQL. Su método write utiliza reemplazo de tabla (if_exists="replace"). La ingesta a Bronze es incremental e idempotente mediante `ON CONFLICT DO NOTHING` (sección 8). Por lo tanto, las tablas de salida Silver y Gold se regeneran en cada ejecución: no existe todavía un mecanismo de actualización incremental ni de conservación histórica de predicciones.
 
 ## 5. Pipeline de entrenamiento
 
@@ -98,10 +104,12 @@ El orquestador de aplicación es la clase MedallionPipeline en pipeline/run.py. 
 5. Ejecuta validación cruzada sobre el conjunto de entrenamiento.
 6. Entrena el clasificador y evalúa sobre test.
 7. Guarda model.joblib y metrics.json.
-8. Si está configurado MLFLOW_TRACKING_URI, registra la corrida y publica el modelo en MLflow.
+8. Si está configurado MLFLOW_TRACKING_URI, registra la corrida y publica el pipeline completo en MLflow; intenta copiar los tres artefactos a MinIO.
+9. Evalúa la promoción de la versión al alias `champion`.
 
 ### 5.1 ¿Qué se guarda y por qué?
 
+- cleaner.joblib: estado del limpiador ajustado con train, compartido entre etapas.
 - model.joblib: un paquete con cleaner, builder y classifier, necesario para aplicar exactamente las transformaciones ajustadas durante el entrenamiento.
 - metrics.json: evidencia de la ejecución y evaluación; se conserva por trazabilidad, no porque la nota del trabajo dependa de obtener una métrica alta.
 - Modelo MLflow: el pipeline de scikit-learn se registra bajo el nombre passenger_satisfaction.
@@ -118,7 +126,9 @@ Model Registry: publica el modelo con registered_model_name="passenger_satisfact
 
 ### 6.1 Consistencia entre modelo y preprocesamiento
 
-En el módulo de inferencia probado, la versión del modelo se obtiene mediante MlflowClient. A partir del run_id asociado se descarga model.joblib, que contiene los transformadores usados en esa misma corrida. Así se evita combinar accidentalmente un modelo con transformaciones ajustadas en otro entrenamiento.
+El modelo registrado es un único `sklearn.pipeline.Pipeline` que encadena limpieza, features y clasificador. Su firma se infiere a partir de una muestra de Bronze sin `satisfaction` ni `raw_id`. Batch y Online resuelven el alias `champion` y cargan la versión concreta, sin descargar transformadores por separado.
+
+La promoción compara `test_fbeta_0.5`: la primera versión se convierte en champion; una nueva versión reemplaza al champion si mejora su métrica. Si empata o es inferior, se conserva la anterior. Si el champion no tiene la métrica registrada, se promueve la candidata. Véase sección 8.3.
 
 ## 7. Inferencia desacoplada: servicio prediction
 
@@ -127,13 +137,12 @@ El módulo predictions.py implementa inferencia por lotes sin volver a ajustar t
 Secuencia implementada y probada:
 
 1. Conecta a MLflow mediante MLFLOW_TRACKING_URI.
-2. Recupera models:/passenger_satisfaction/1.
-3. Identifica el run_id de esa versión y descarga model.joblib de la misma corrida.
+2. Resuelve el alias `champion` con `MlflowClient` y obtiene versión y run_id.
+3. Carga el pipeline completo mediante `mlflow.sklearn.load_model` usando la versión concreta.
 4. Lee los registros de bronze.passenger_satisfaction_predict.
-5. Aplica cleaner.transform() y builder.transform().
-6. Selecciona las columnas definidas en FEATURES.
-7. Ejecuta modelo.predict(X).
-8. Escribe id, predicted_satisfaction y model_version en gold.passenger_satisfaction_predictions.
+5. Elimina `raw_id` si existe.
+6. Ejecuta `modelo.predict(X)`, que incluye limpieza, features y clasificación.
+7. Escribe id, predicted_satisfaction y model_version en gold.passenger_satisfaction_predictions.
 
 Prueba realizada: se ejecutó el contenedor prediction con 100 pasajeros y se almacenaron 100 resultados en PostgreSQL.
 
@@ -207,13 +216,13 @@ Las credenciales de los servicios (PostgreSQL, MinIO y Airflow) se leen de un ar
 
 ```bash
 cp .env.example .env
-docker compose up -d --build postgres mlflow airflow-apiserver airflow-scheduler airflow-dag-processor
+docker compose up -d --build postgres mlflow s3 create_s3_buckets airflow-apiserver airflow-scheduler airflow-dag-processor
 ```
 
 Notas sobre las credenciales:
 
 - Los comandos de este README usan los valores de `.env.example` (por ejemplo, el usuario `postgres` en `psql -U postgres`). Si se cambian en el `.env`, hay que ajustarlos.
-- PostgreSQL toma el usuario y la contraseña solo la primera vez que se crea su volumen. Si se cambian después del primer arranque, hay que recrear los volúmenes con `docker compose down -v`, que borra los datos.
+- PostgreSQL toma el usuario y la contraseña solo la primera vez que se crea su volumen. Si se cambian después del primer arranque, se deben gestionar las credenciales de la base existente. No eliminar volúmenes con datos que se quieran conservar; `docker compose down -v` borra datos.
 
 #### Descarga de Kaggle
 
@@ -299,7 +308,7 @@ Cada tarea ejecuta un método de `MedallionPipeline` (`pipeline/run.py`). Como c
 | `bronze_to_silver` | Bronze | Silver y `cleaner.joblib` (DataCleaner ajustado solo con train) |
 | `silver_to_gold` | Silver | Gold |
 | `train_and_evaluate` | Gold y `cleaner.joblib` | `model.joblib` y `metrics.json` |
-| `register_model` | Artefactos y una muestra de Gold | Corrida y nueva versión de `passenger_satisfaction` en MLflow |
+| `register_model` | Artefactos y una muestra de Bronze | Corrida y nueva versión de `passenger_satisfaction` en MLflow; intento de copia a MinIO |
 | `promote_if_better` | Métricas en MLflow | Alias `champion` |
 
 **Promoción**: `promote_if_better` compara la métrica `test_fbeta_0.5` de la versión nueva con la del modelo que tiene el alias `champion`. El alias pasa a la versión nueva solo si la supera; si empata o es peor, se mantiene el `champion` actual. Si todavía no hay `champion`, la primera versión registrada lo es. La métrica y el alias se configuran con las constantes `PROMOTION_METRIC` y `CHAMPION_ALIAS` de `pipeline/run.py`. La inferencia puede cargar el modelo vigente con `models:/passenger_satisfaction@champion`.
@@ -326,8 +335,8 @@ El DAG solo orquesta: qué versión del modelo se usa y cómo se escriben los re
 
 - Docker Desktop con Docker Compose disponible.
 - Git para obtener el repositorio.
-- Puertos locales 5432 (PostgreSQL), 5000 (MLflow), 8000 (API), 9000 y 9001 (MinIO) disponibles, o adaptar el mapeo.
-- La versión integrada del repositorio (rama main) con el servicio prediction para ejecutar inferencia.
+- Puertos locales 5432 (PostgreSQL), 5000 (MLflow), 8000 (API), 8001 (dashboard), 8080 (Airflow), 9000 y 9001 (MinIO) disponibles, o adaptar el mapeo.
+- La versión integrada del repositorio (staging durante la validación; main una vez aprobada la entrega).
 
 > Advertencia: los siguientes comandos asumen que los scripts de inicialización se ejecutan sobre un volumen PostgreSQL nuevo. Si ya existe db_data, los scripts de inicialización no necesariamente se vuelven a ejecutar.
 
@@ -341,7 +350,7 @@ cd MLOPs1_CEIA
 cp .env.example .env
 
 # Levantar base de datos y servidor MLflow
-docker compose up -d --build postgres mlflow
+docker compose up -d --build postgres mlflow s3 create_s3_buckets
 
 # Verificar estado
 docker compose ps
@@ -349,13 +358,13 @@ docker compose ps
 
 La interfaz MLflow estará disponible localmente en el puerto 5000. En la primera inicialización, PostgreSQL prepara las bases, los esquemas y los datos incluidos en los CSV.
 
-Opcionalmente, para levantar también MinIO y crear el bucket `data`:
+Verificar que el servicio MinIO esté saludable y que el inicializador haya creado los buckets `data` y `models`:
 
 ```bash
-docker compose up -d s3 create_s3_buckets
+docker compose logs create_s3_buckets
 ```
 
-La consola web de MinIO queda disponible en el puerto 9001 (usuario `minio`, contraseña `minio123`, definidos en docker-compose.yml).
+La consola web de MinIO está en el puerto 9001; las credenciales se definen en `.env`.
 
 ### 9.3 Entrenar y registrar el modelo
 
@@ -381,6 +390,12 @@ docker compose exec -T postgres psql -U postgres -d mlops_ceia < scripts/create_
 ```
 
 Nota: el script fue probado con una base que ya contenía los datos de test. Si la tabla de origen no existe, debe resolverse primero la carga de Bronze.
+
+Windows PowerShell:
+
+```powershell
+Get-Content scripts/create_prediction_data.sql -Raw | docker compose exec -T postgres psql -U postgres -d mlops_ceia
+```
 
 ### 9.5 Ejecutar inferencia
 
@@ -415,11 +430,21 @@ docker compose up -d --build api
 
 Abrir `http://localhost:8000/docs` para probar la API desde Swagger UI. Los requisitos del modelo y un ejemplo completo se detallan en la sección 13.
 
+### 9.8 Ejecución orquestada y dashboard
+
+Como alternativa al entrenamiento y la inferencia por contenedores de ejecución puntual, levantar Airflow según la sección 8.2 y ejecutar `ingest_bronze`, `train_passenger_satisfaction`, preparar los pasajeros de prueba (9.4) y ejecutar `batch_predict`, esperando el éxito de cada etapa. Verificar el alias en MLflow, los objetos en MinIO y los resultados en Gold. Levantar la API según 9.7 y el dashboard según la sección 14.
+
+La prueba integral desde un clon limpio de staging fue realizada exitosamente el 13/12/2026 sobre el commit `b7a4e87`, utilizando contenedores, redes y volúmenes independientes del entorno de desarrollo. Los resultados se detallan en la sección 11.
+
 ## 10. Organización del repositorio
 
 ```text
 MLOPs1_CEIA/
 ├── README.md                        # Documentación del proyecto
+├── DASHBOARD_README.md              # Guía del dashboard
+├── Negocio.md                       # Contexto del problema
+├── .env.example                     # Configuración local de ejemplo
+├── docker-compose.dashboard.yml     # Dashboard independiente
 ├── docker-compose.yml               # Infraestructura y servicios
 ├── .dockerignore                    # Contexto de construcción de imágenes
 ├── Dockerfiles/
@@ -443,6 +468,10 @@ MLOPs1_CEIA/
 │   ├── api/                         # Servicio de inferencia Online
 │   │   ├── Dockerfile
 │   │   └── requirements.txt
+│   ├── dashboard/                   # Imagen del dashboard
+│   │   ├── Dockerfile
+│   │   ├── Dockerfile.dockerignore
+│   │   └── requirements.txt
 │   └── prediction/                  # Servicio de inferencia
 │       ├── Dockerfile
 │       └── requirements.txt
@@ -458,6 +487,13 @@ MLOPs1_CEIA/
 │   ├── __init__.py
 │   ├── main.py                      # Endpoints REST e integración con MLflow
 │   └── schemas.py                   # Validación de entrada y salida
+├── dashboard/                       # Backend y archivos estáticos
+│   ├── __init__.py
+│   ├── main.py
+│   └── static/
+│       ├── app.js
+│       ├── index.html
+│       └── styles.css
 ├── pipeline/
 │   ├── config.py                    # Definiciones de columnas y variables
 │   ├── database.py                  # Acceso a PostgreSQL
@@ -465,6 +501,11 @@ MLOPs1_CEIA/
 │   ├── cleaning.py                  # Limpieza y ajuste de imputación
 │   ├── features.py                  # Ingeniería de características
 │   ├── training.py                  # Clasificador y evaluación
+│   ├── s3.py                        # Subida de artefactos a MinIO
+│   ├── test_cleaning.py
+│   ├── test_features.py
+│   ├── test_inference_pipeline.py
+│   ├── test_s3.py
 │   └── run.py                       # Pipeline de entrenamiento
 ├── predictions.py                   # Inferencia
 ├── scripts/
@@ -484,14 +525,70 @@ La evaluación de esta entrega se enfoca en la ejecución técnica y en la traza
 | Inicialización | Existen esquemas Bronze, Silver y Gold y las tablas de origen |
 | Entrenamiento | trainer finaliza y genera artefactos locales |
 | Registro | MLflow muestra una corrida y una versión del modelo passenger_satisfaction |
-| Consistencia | El paquete de transformadores corresponde al run_id de la versión utilizada |
+| Consistencia | El pipeline completo corresponde a la versión resuelta mediante champion |
 | Datos de prueba | La tabla de inferencia contiene 100 pasajeros sin satisfaction |
 | Inferencia | prediction procesa esos registros sin reentrenar |
 | Persistencia | La tabla Gold de predicciones incluye id, resultado y versión |
 | API Online | GET /health devuelve HTTP 200; POST /predict devuelve predicción y versión |
 | Validación de entrada | Un valor no convertible a entero en age devuelve HTTP 422 |
 | Consistencia Batch/Online | Mismos datos y misma versión del modelo producen la misma predicción en la prueba realizada |
+| MinIO | Los tres archivos esperados aparecen en el bucket models |
+| Airflow | Los DAGs completan sus tareas según el flujo previsto |
+| Dashboard | Consulta de pasajeros, inferencia y comparación de versiones |
 | Portabilidad | Los servicios pueden construirse en otro equipo con Docker y datos/modelo inicializados |
+
+Los tests unitarios cubren limpieza, features, pipeline de inferencia y cliente S3. Con Airflow levantado se pueden ejecutar mediante:
+
+```bash
+docker compose exec airflow-scheduler /opt/ml-venv/bin/python -m unittest pipeline.test_cleaning pipeline.test_features pipeline.test_inference_pipeline pipeline.test_s3 -v
+```
+
+### 11.1 Validación integral desde un clon limpio
+
+El 13/12/2026 se realizó una validación integral de la rama `staging` (commit `b7a4e87`) desde un clon limpio del repositorio, utilizando un entorno Docker independiente y volúmenes nuevos.
+
+| Prueba | Resultado obtenido |
+|---|---|
+| Configuración de Docker Compose | Correcta |
+| Construcción e inicialización de servicios | Exitosa |
+| PostgreSQL Bronze Train | 103.904 registros |
+| PostgreSQL Bronze Test | 25.976 registros |
+| Tests unitarios | 12 de 12 exitosos |
+| Airflow: `smoke_test` | Success |
+| Airflow: `ingest_bronze` | Success |
+| Airflow: `train_passenger_satisfaction` | Success |
+| Registro del modelo en MLflow | Versión 1 |
+| Promoción automática | Alias `champion` asignado a la versión 1 |
+| MinIO | Buckets `data` y `models` creados; tres artefactos almacenados en `models` |
+| Airflow: `batch_predict` | Success |
+| Predicciones almacenadas en Gold | 100 registros |
+| Distribución de predicciones | 47 `satisfied` y 53 `not satisfied` |
+| Versión utilizada en Batch | Versión 1 |
+| API: GET /health | HTTP 200 |
+| API: POST /predict válido | HTTP 200 |
+| API: entrada inválida | HTTP 422 |
+| Dashboard | Conectividad con PostgreSQL, MLflow, FastAPI y Airflow API |
+| Consistencia Batch / Online / Dashboard | Coincidencia de predicción y versión para el pasajero evaluado |
+
+### 11.2 Consistencia de inferencia
+
+Para verificar la consistencia entre los distintos mecanismos de inferencia, se utilizó el pasajero con ID `19556`, manteniendo los mismos datos de entrada.
+
+| Mecanismo | Predicción | Versión |
+|---|---|---|
+| Batch (PostgreSQL Gold) | satisfied | 1 |
+| API REST | satisfied | 1 |
+| Dashboard: diagnóstico directo | satisfied | 1 |
+
+Los tres mecanismos produjeron el mismo resultado utilizando la misma versión del modelo registrado en MLflow.
+
+### 11.3 Conclusión de la validación
+
+La prueba confirmó la reproducibilidad del flujo completo, desde la inicialización de la infraestructura hasta la inferencia Batch y Online, incluyendo la orquestación, el registro y promoción del modelo, el almacenamiento complementario de artefactos y la visualización interactiva.
+
+No fue necesario modificar el código fuente versionado para completar la validación.
+
+La prueba se realizó en un entorno Docker local, reutilizando la caché de construcción disponible. La comparación entre mecanismos de inferencia se realizó sobre un pasajero representativo y no constituye una validación exhaustiva de todas las entradas posibles. Airflow funcionó con LocalExecutor y sin un servicio triggerer configurado.
 
 ## 12. Decisiones arquitectónicas y justificación
 
@@ -504,8 +601,10 @@ La evaluación de esta entrega se enfoca en la ejecución técnica y en la traza
 | Docker por proceso | Aislamiento de dependencias y portabilidad | Se deben construir imágenes y configurar servicios |
 | Inferencia independiente | No necesita volver a entrenar | Requiere modelo y artefactos previamente disponibles |
 | SQL de datos de prueba | Permite demostrar el flujo sin fuente externa nueva | Depende de Bronze Test ya cargado |
-| MinIO (compatible con S3) | Deja lista la base para almacenamiento de objetos y artefactos | Aún no integrado con MLflow ni con el pipeline; sin volumen persistente |
+| MinIO (compatible con S3) | Copia complementaria de artefactos en almacenamiento persistente | Nombres fijos, sin versionado por corrida; MLflow mantiene su propio almacenamiento |
 | API REST independiente | Permite inferencia bajo demanda sin ejecutar Airflow ni reentrenar | Carga el modelo en cada petición; requiere MLflow disponible y un alias compatible |
+| Alias champion | Desacopla inferencia de números de versión fijos | Requiere un modelo compatible promovido |
+| Dashboard separado | Demostración sin modificar servicios centrales | Depende de la infraestructura existente |
 | Git con flujo feature → staging → main | Revisión y control de integración mediante Pull Requests | La integración depende de revisión y aprobación |
 
 ## 13. API REST de inferencia Online
@@ -534,7 +633,7 @@ La API recibe los datos directamente del cliente y no consulta ni escribe las ta
 - El modelo `passenger_satisfaction` debe tener el alias `champion` asociado a una versión que contenga el pipeline completo (limpieza, features y clasificador), con la firma de entrada de los datos originales.
 - El puerto local 8000 debe estar disponible.
 
-> Dependencia de integración: esta implementación requiere el cambio de registro del pipeline completo del PR #8. En un entorno con versiones anteriores, verificar que `champion` apunte a un pipeline compatible. Si la nueva versión empata en la métrica de promoción, el alias anterior puede mantenerse y será necesario actualizarlo de forma controlada en MLflow. No se requiere una versión numérica fija.
+> Dependencia de integración: el registro del pipeline completo del PR #8 ya está integrado. En un entorno con versiones anteriores, verificar que `champion` apunte a un pipeline compatible. Si la nueva versión empata en la métrica de promoción, el alias anterior puede mantenerse y será necesario actualizarlo de forma controlada en MLflow. No se requiere una versión numérica fija.
 
 ```bash
 docker compose build api
@@ -623,3 +722,25 @@ docker compose exec postgres psql -U postgres -d mlops_ceia -c "SELECT id, predi
 ### 13.6 Alcance y limitaciones
 
 La implementación está orientada a una demostración académica local. Carga el modelo en cada petición para mantener la lógica simple y utilizar la versión vigente del alias; no incorpora caché, autenticación, persistencia de solicitudes ni monitoreo de latencia. Los errores internos devuelven HTTP 500 con detalle de la excepción, apropiado para diagnóstico local pero no para exposición pública. La validación de Pydantic comprueba los campos y tipos declarados, sin imponer todos los rangos y categorías del dominio. La prueba de rendimiento indicada es una observación local, no un benchmark.
+
+## 14. Dashboard interactivo
+
+El dashboard ofrece una demostración local de la arquitectura. Permite consultar pasajeros de Bronze, modificar datos de entrada, ejecutar inferencia mediante FastAPI o diagnosticar directamente el pipeline registrado en MLflow, observar tiempos por etapa y comparar con predicciones Batch persistidas en Gold. La comparación advierte cuando las versiones o los datos de entrada no son equivalentes.
+
+Se ejecuta en un Compose independiente (`docker-compose.dashboard.yml`), conectado a la red existente de los servicios principales. No entrena modelos ni escribe predicciones en PostgreSQL; sus consultas SQL utilizan una sesión de solo lectura.
+
+Con PostgreSQL, MLflow, API y Airflow levantados, un champion compatible y el `.env` configurado, ejecutar:
+
+```bash
+docker compose -p mlops-demo -f docker-compose.dashboard.yml up -d --build --no-deps dashboard
+```
+
+Abrir `http://localhost:8001`. La red por defecto esperada es `mlops1_ceia_default`; si el proyecto principal utiliza otro nombre, configurar `MLOPS_NETWORK` con la red correspondiente.
+
+Para detener únicamente el dashboard:
+
+```bash
+docker compose -p mlops-demo -f docker-compose.dashboard.yml down
+```
+
+La guía detallada de operación, configuración y limitaciones está en [DASHBOARD_README.md](DASHBOARD_README.md). El dashboard fue probado en el entorno de desarrollo con el champion versión 3 y posteriormente validado desde un clon limpio con el champion versión 1, verificando la consistencia entre la API REST, el diagnóstico directo y las predicciones almacenadas en Gold.
