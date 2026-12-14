@@ -102,3 +102,14 @@ class SatisfactionClassifier:
             "precision": precision_score(y_true, y_pred, pos_label=POS_LABEL),
             "recall": recall_score(y_true, y_pred, pos_label=POS_LABEL),
         }
+
+def build_inference_pipeline(cleaner, builder, classifier: SatisfactionClassifier) -> Pipeline:
+    """Encadena limpieza, features y clasificador ya entrenados en un único Pipeline.
+
+    El Pipeline recibe datos crudos de bronze y devuelve la predicción.
+    """
+    return Pipeline([
+        ("cleaner", cleaner),
+        ("features", builder),
+        ("model", classifier.pipeline),
+    ])

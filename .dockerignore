@@ -2,9 +2,15 @@
 !Dockerfiles/
 !Dockerfiles/trainer/
 !Dockerfiles/trainer/requirements.txt
+!Dockerfiles/airflow/
+!Dockerfiles/airflow/requirements.txt
 !Dockerfiles/prediction/
 !Dockerfiles/prediction/requirements.txt
 !pipeline/
 !pipeline/**
 !predictions.py
+!Dockerfiles/api/
+!Dockerfiles/api/requirements.txt
+!api/
+!api/**
 **/__pycache__

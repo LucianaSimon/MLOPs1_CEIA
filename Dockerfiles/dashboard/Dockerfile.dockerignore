@@ -1,0 +1,11 @@
+*
+!Dockerfiles/
+!Dockerfiles/dashboard/
+!Dockerfiles/dashboard/requirements.txt
+!dashboard/
+!dashboard/**
+!api/
+!api/**
+!pipeline/
+!pipeline/**
+**/__pycache__
